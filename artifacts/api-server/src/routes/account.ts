@@ -24,6 +24,7 @@ import { randomUUID, createHash, randomInt } from "crypto";
 import { requireAccount, requireAccountIdentity, issueAccountCookieForAccount, refreshAccountCookie, revokeToken, extractJtiFromCookie, getAccountCookieOptions } from "../middleware/account-auth";
 import { writeLog } from "../lib/audit-log";
 import { normalizeToCode as normalizeCountryToCode } from "../lib/country-utils";
+import { groupBuyOrderCountryError } from "../lib/group-buy-country-eligibility";
 import { assertSupplierOrderEditable } from "../lib/supplier-batch-protection";
 import { notifyUser, sendTelegramMessage, sendAdminMessage, notifyUserFromTemplate, sendAdminFromTemplate } from "../lib/telegram";
 import { maybeSubmitSharedOrder } from "../lib/wholesale-submit";
@@ -2881,6 +2882,11 @@ router.post("/account/orders/:id/shipping-address", requireAccount, async (req, 
   }
 
   if (shippingCountry && normalizeCountryToCode(String(shippingCountry)) !== normalizeCountryToCode(order.shippingCountry ?? "")) {
+    const countryError = await groupBuyOrderCountryError(order.groupBuyId, tg, shippingCountry);
+    if (countryError) {
+      res.status(403).json({ error: countryError, code: "GROUP_BUY_COUNTRY_RESTRICTED" });
+      return;
+    }
     await assertSupplierOrderEditable(db, [order.id]);
   }
 

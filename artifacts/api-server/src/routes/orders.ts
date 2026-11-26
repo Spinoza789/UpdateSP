@@ -7,6 +7,7 @@ import { OnwardDeliveryError, validOnwardMethod } from "../lib/gb-onward-deliver
 import { assertNoActiveRefund, refundMutableOrderWhere, RefundMutationBlockedError } from "../lib/refund-mutation-guard";
 import { assertSupplierOrderEditable } from "../lib/supplier-batch-protection";
 import { normalizeToCode as supplierCountryCode } from "../lib/country-utils";
+import { groupBuyOrderCountryError } from "../lib/group-buy-country-eligibility";
 import { groupBuyCreditsAllowed } from "../lib/group-buy-credit-policy";
 import { calculateCouponDiscount, CouponError, couponProblem, couponQuoteMatches } from "../lib/group-buy-coupon-policy";
 import { assertGroupStock } from "../lib/group-buy-stock";
@@ -951,6 +952,16 @@ router.post("/orders", async (req, res, next): Promise<void> => {
 
     if (!gb || (gb.status !== "active" && !gb.allowExtraOrders && !membership.allowExtraOrder && !halfKitCheckout)) {
       res.status(403).json({ error: "This group buy is not currently accepting orders" });
+      return;
+    }
+    const countryError = await groupBuyOrderCountryError(
+      normalizedGroupBuyId,
+      sessionUsername,
+      additionParent ? additionParent.shippingCountry ?? "" : clientShippingCountry,
+      additionParent ? undefined : memberDeliveryCountry,
+    );
+    if (countryError) {
+      res.status(403).json({ error: countryError, code: "GROUP_BUY_COUNTRY_RESTRICTED" });
       return;
     }
     if (typeof clientCreditsApplied === "number" && clientCreditsApplied > 0 && gb.allowCredits === false) {
@@ -2371,6 +2382,18 @@ router.put("/orders/:orderId", requireAccount, async (req, res): Promise<void> =
     return;
   }
 
+  // Preserve historical orders, but a customer cannot move delivery to a
+  // prohibited country through a full order edit.
+  if (order.groupBuyId && order.orderType !== "wholesale" && order.orderType !== "wholesale_shared"
+    && clientShippingCountry != null
+    && supplierCountryCode(String(clientShippingCountry)) !== supplierCountryCode(order.shippingCountry ?? "")) {
+    const countryError = await groupBuyOrderCountryError(order.groupBuyId, accountUsername, clientShippingCountry);
+    if (countryError) {
+      res.status(403).json({ error: countryError, code: "GROUP_BUY_COUNTRY_RESTRICTED" });
+      return;
+    }
+  }
+
   if (order.groupBuyId && order.orderType !== "wholesale" && order.orderType !== "wholesale_shared") {
     try { await validateEuDeliveryCheckout(order.groupBuyId, { username: tg }, { ...order, ...req.body }, rawId); }
     catch (error) {
@@ -2912,6 +2935,11 @@ router.post("/orders/:orderId/shipping-address", async (req, res): Promise<void>
   }
 
   if (shippingCountry && supplierCountryCode(String(shippingCountry)) !== supplierCountryCode(order.shippingCountry ?? "")) {
+    const countryError = await groupBuyOrderCountryError(order.groupBuyId, order.telegramUsername, shippingCountry);
+    if (countryError) {
+      res.status(403).json({ error: countryError, code: "GROUP_BUY_COUNTRY_RESTRICTED" });
+      return;
+    }
     await assertSupplierOrderEditable(db, [order.id]);
   }
 
