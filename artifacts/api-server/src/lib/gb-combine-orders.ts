@@ -12,6 +12,23 @@ export const MERGED_ORDER_MARKER = "merged";
 export const isMergedAwayOrder = (deletedBy: string | null | undefined) =>
   typeof deletedBy === "string" && (deletedBy === MERGED_ORDER_MARKER || deletedBy.startsWith(`${MERGED_ORDER_MARKER}:`));
 
+export const COMBINE_DELIVERY_FIELDS = [
+  "shippingName", "shippingAddress", "shippingCountry", "shippingCity", "shippingPostcode",
+  "shippingPhone", "shippingEmail", "shippingCarrier", "deliveryMethod", "deliveryMethodId",
+  "countryLegId", "reshipperUsername", "reshipperCleared", "routingType", "reshipperHubCountry",
+  "directShippingRequested", "requiresAddressOverride", "requiresQrCodeOverride",
+  "inpostQrCode", "royalMailQrCode", "qrCodes",
+] as const;
+
+type DeliverySnapshot = Partial<Record<typeof COMBINE_DELIVERY_FIELDS[number], unknown>>;
+const deliveryValue = (value: unknown): string => {
+  if (value == null) return "";
+  if (typeof value === "object" && !Array.isArray(value)) {
+    return JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
+  }
+  return typeof value === "string" ? value.trim() : String(value);
+};
+
 export interface CombineOrderFacts {
   id: string; code: string | null; groupBuyId: string | null; telegramUsername: string;
   deletedAt: Date | string | null; status: string; orderType: string | null;
@@ -27,6 +44,8 @@ export interface CombineOrderFacts {
   /** Invoices, COA requests, change requests or dispatch photos attached to the order. */
   hasAttachedRecords: boolean;
   hasAdditions: boolean;
+  /** Read from both locked order rows; unavailable snapshots must not permit a full merge. */
+  delivery?: DeliverySnapshot;
 }
 
 export type CombinePlan =
@@ -63,6 +82,10 @@ export function planCombine(kept: CombineOrderFacts, other: CombineOrderFacts): 
 
   // Anything below prevents moving items and money, but the orders can still be linked.
   const link: string[] = [];
+  if (!kept.delivery || !other.delivery || COMBINE_DELIVERY_FIELDS.some(field =>
+    deliveryValue(kept.delivery![field]) !== deliveryValue(other.delivery![field]))) {
+    link.push("Delivery details or parcel labels differ or are unavailable. Link the orders to preserve each delivery.");
+  }
   for (const order of [kept, other]) {
     if (order.hasSupplierAllocation) link.push(`${ref(order)} is in a saved supplier batch, so its items cannot change.`);
     if (order.hasHalfKitClaim) link.push(`${ref(order)} has a half-kit claim.`);
@@ -133,7 +156,7 @@ export function mergeOrderMoney(kept: MergeMoneyInput, other: MergeMoneyInput) {
   };
 }
 
-export interface MergeLine { id: string; productId: string; quantity: unknown; unitPrice: unknown; lineTotal: unknown }
+export interface MergeLine { id: string; productId: string; productName?: string; quantity: unknown; unitPrice: unknown; lineTotal: unknown }
 
 /** How the other order's lines fold into the kept order: same product at the same price is added together. */
 export function mergeLineItems(kept: MergeLine[], other: MergeLine[]) {
@@ -142,7 +165,10 @@ export function mergeLineItems(kept: MergeLine[], other: MergeLine[]) {
   const remove: string[] = [];
   const working = kept.map(line => ({ ...line }));
   for (const line of other) {
-    const match = working.find(candidate => candidate.productId === line.productId && cents(candidate.unitPrice) === cents(line.unitPrice));
+    // Custom rows have no catalogue identity. Even the same typed name is not
+    // sufficient evidence to discard one of those original lines.
+    const match = line.productId?.trim() ? working.find(candidate =>
+      candidate.productId === line.productId && cents(candidate.unitPrice) === cents(line.unitPrice)) : undefined;
     if (!match) { move.push(line.id); continue; }
     match.quantity = (Math.round((Number(match.quantity) + Number(line.quantity)) * 100) / 100).toFixed(2);
     match.lineTotal = money(cents(match.lineTotal) + cents(line.lineTotal));

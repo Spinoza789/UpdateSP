@@ -9,7 +9,7 @@ import { writeLog } from "../lib/audit-log";
 import { ACTIVE_REFUND_STATUSES } from "../lib/refund-mutation-guard";
 import { ensureAdditionReferences } from "../lib/addition-order-references";
 import {
-  MERGED_ORDER_MARKER, mergeLineItems, mergeOrderMoney, planCombine, type CombineOrderFacts, type CombinePlan,
+  COMBINE_DELIVERY_FIELDS, MERGED_ORDER_MARKER, mergeLineItems, mergeOrderMoney, planCombine, type CombineOrderFacts, type CombinePlan,
 } from "../lib/gb-combine-orders";
 
 const router: IRouter = Router();
@@ -45,6 +45,7 @@ async function orderFacts(tx: Tx, orders: Array<typeof ordersTable.$inferSelect>
       balancePaymentStatus: order.balancePaymentStatus, trackingNumber: order.trackingNumber,
       hasSupplierAllocation: row.allocation === true, hasHalfKitClaim: row.half_kit === true, hasRefund: row.refund === true,
       hasActiveRefund: row.active_refund === true, hasAttachedRecords: row.attached === true, hasAdditions: row.additions === true,
+      delivery: Object.fromEntries(COMBINE_DELIVERY_FIELDS.map(field => [field, order[field]])),
     } satisfies CombineOrderFacts];
   }));
 }

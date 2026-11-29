@@ -8330,13 +8330,16 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     .filter(li => !li.id && (li.productId || li.customKey))
     .reduce((sum, li) => sum + Number(li.customKey ? li.unitPrice ?? 0 : gbProducts.find(p => p.id === li.productId)?.price ?? 0) * Number(li.quantity), 0) * 100) / 100;
 
-  const saveEdit = async (o: OrgOrder) => {
+  const saveEdit = async (o: OrgOrder, section: "all" | "items" | "status" | "payment" = "all") => {
     const edit = edits[o.id];
     if (!edit) return;
+    const savesItems = section === "all" || section === "items";
+    const savesStatus = section === "all" || section === "status";
+    const savesPayment = section === "all" || section === "payment";
     // A payment request only applies to products added to an already-paid order.
-    const requestsPayment = gb.organiserCanEditQuantities
+    const requestsPayment = savesItems && gb.organiserCanEditQuantities
       && edit.lineItems.some(li => !li.id && (li.productId || li.customKey))
-      && isPaidLike(gb.organiserCanEditPaymentStatus ? edit.paymentStatus : o.paymentStatus);
+      && isPaidLike(savesStatus && gb.organiserCanEditPaymentStatus ? edit.paymentStatus : o.paymentStatus);
     const paymentError = requestsPayment ? paymentRequestError(edit.requestPayment, addedProductsTotal(edit)) : null;
     if (paymentError) { setSaveErr(prev => ({ ...prev, [o.id]: paymentError })); return; }
     setSaving(prev => ({ ...prev, [o.id]: true }));
@@ -8351,12 +8354,14 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
         method: "PATCH", credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          status: edit.status,
-          paymentStatus: edit.paymentStatus,
-          adminNotes: edit.adminNotes.trim() || null,
-          trackingNumbers: edit.trackingNumbers.filter(Boolean),
-          paymentTxHashes: edit.paymentTxHashes.filter(Boolean),
-          lineItems: gb.organiserCanEditQuantities && quantitiesChanged ? edit.lineItems : undefined,
+          ...(savesStatus ? {
+            status: edit.status,
+            paymentStatus: edit.paymentStatus,
+            adminNotes: edit.adminNotes.trim() || null,
+            trackingNumbers: edit.trackingNumbers.filter(Boolean),
+          } : {}),
+          ...(savesPayment ? { paymentTxHashes: edit.paymentTxHashes.filter(Boolean) } : {}),
+          lineItems: savesItems && gb.organiserCanEditQuantities && quantitiesChanged ? edit.lineItems : undefined,
           requestPayment: requestsPayment ? paymentRequestBody(edit.requestPayment) : undefined,
         }),
       });
@@ -8377,9 +8382,26 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
         balancePaymentStatus: data.order.balancePaymentStatus !== undefined ? data.order.balancePaymentStatus : ord.balancePaymentStatus,
         lineItems: data.order.lineItems?.length ? data.order.lineItems : ord.lineItems,
       } : ord));
-      setSaveOk(prev => ({ ...prev, [o.id]: true }));
-      setTimeout(() => setSaveOk(prev => ({ ...prev, [o.id]: false })), 2000);
-      closeEdit(o.id);
+      const feedbackKey = section === "all" ? o.id : `${o.id}:${section}`;
+      setSaveOk(prev => ({ ...prev, [feedbackKey]: true }));
+      setTimeout(() => setSaveOk(prev => ({ ...prev, [feedbackKey]: false })), 2000);
+      if (section === "all") {
+        closeEdit(o.id);
+      } else {
+        // Keep other sections' unfinished edits. Newly inserted items must use
+        // their saved IDs or the next save would add them a second time.
+        setEdits(prev => !prev[o.id] ? prev : ({
+          ...prev,
+          [o.id]: {
+            ...prev[o.id],
+            ...(savesItems ? {
+              lineItems: (data.order.lineItems ?? o.lineItems).map((li: { id: string; quantity: number }) =>
+                ({ id: li.id, quantity: Number(li.quantity) })),
+              requestPayment: NO_PAYMENT_REQUEST,
+            } : {}),
+          },
+        }));
+      }
     } catch { setSaveErr(prev => ({ ...prev, [o.id]: "Connection error" })); }
     finally { setSaving(prev => ({ ...prev, [o.id]: false })); }
   };
@@ -10076,9 +10098,9 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                       )}
                         <div className="oo-section-save">
                           {saveErr[o.id] && <p role="alert" className="oo-combine-error">{saveErr[o.id]}</p>}
-                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o)} disabled={saving[o.id]} title="Saves all changes to this order">
+                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o, "items")} disabled={saving[o.id]} title="Saves only items and their payment request">
                             {saving[o.id] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                            {saving[o.id] ? "Saving…" : "Save items"}
+                            {saving[o.id] ? "Saving…" : saveOk[`${o.id}:items`] ? "Items saved" : "Save items"}
                           </button>
                         </div>
                       </section>
@@ -10160,9 +10182,9 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                       )}
                         <div className="oo-section-save">
                           {saveErr[o.id] && <p role="alert" className="oo-combine-error">{saveErr[o.id]}</p>}
-                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o)} disabled={saving[o.id]} title="Saves all changes to this order">
+                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o, "status")} disabled={saving[o.id]} title="Saves only status, tracking and internal notes">
                             {saving[o.id] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                            {saving[o.id] ? "Saving…" : "Save status & tracking"}
+                            {saving[o.id] ? "Saving…" : saveOk[`${o.id}:status`] ? "Status & tracking saved" : "Save status & tracking"}
                           </button>
                         </div>
                       </section>
@@ -10316,9 +10338,9 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                       )}
                         <div className="oo-section-save">
                           {saveErr[o.id] && <p role="alert" className="oo-combine-error">{saveErr[o.id]}</p>}
-                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o)} disabled={saving[o.id]} title="Saves all changes to this order">
+                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o, "payment")} disabled={saving[o.id]} title="Saves only payment transaction references">
                             {saving[o.id] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                            {saving[o.id] ? "Saving…" : "Save payment details"}
+                            {saving[o.id] ? "Saving…" : saveOk[`${o.id}:payment`] ? "Payment details saved" : "Save payment details"}
                           </button>
                         </div>
                       <OrderTransactionEvidence groupBuyId={gb.id} orderId={o.id} order={o} />
@@ -10363,7 +10385,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                           style={{ background: saveOk[o.id] ? "#16A34A" : "var(--t-blue-deep)" }}
                         >
                           {saving[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : saveOk[o.id] ? <CheckCircle2 className="w-3 h-3" /> : <Check className="w-3 h-3" />}
-                          {saving[o.id] ? "Saving…" : saveOk[o.id] ? "Saved!" : "Save Changes"}
+                          {saving[o.id] ? "Saving…" : saveOk[o.id] ? "Saved!" : "Save all changes"}
                         </button>
                         <button onClick={() => closeEdit(o.id)} className="h-8 px-3 rounded-lg text-xs font-bold" style={{ background: "var(--t-surface)", border: "1px solid var(--t-border)", color: "var(--t-muted)" }}>Cancel</button>
                         <div className="flex-1" />

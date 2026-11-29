@@ -105,8 +105,8 @@ function CryptoSection() {
           <h2 className="m-0 text-[22px] font-bold tracking-tight" style={{ color: text }}>Paying with crypto</h2>
           <p className="mt-1.5 text-[14px]" style={{ color: muted, lineHeight: 1.5 }}>Answer two questions and we will show the guide that matches your apps.</p>
         </div>
-        <ChoiceButtons<CryptoExchange> label="1. Which exchange do you use?" options={CRYPTO_EXCHANGES} value={choice.exchange} onPick={exchange => pick({ exchange })} />
-        <ChoiceButtons<CryptoWallet> label="2. Which wallet?" options={CRYPTO_WALLETS} value={choice.wallet} onPick={wallet => pick({ wallet })} />
+        <ChoiceButtons label="1. Which exchange do you use?" options={CRYPTO_EXCHANGES} value={choice.exchange} onPick={(exchange: CryptoExchange) => pick({ exchange })} />
+        <ChoiceButtons label="2. Which wallet?" options={CRYPTO_WALLETS} value={choice.wallet} onPick={(wallet: CryptoWallet) => pick({ wallet })} />
         <p className="m-0 text-[13px]" style={{ color: subtle, lineHeight: 1.5 }}>Not sure yet? Pick any pair. The first minute explains what an exchange and a wallet are.</p>
       </div>
       {guide && <div className="flex min-w-0 flex-col gap-3.5" style={{ flex: "2 1 420px" }}>

@@ -8,6 +8,7 @@ const order = (overrides: Partial<CombineOrderFacts> = {}): CombineOrderFacts =>
   sharedOrderId: null, additionOfOrderId: null, paymentStatus: "confirmed", balancePaymentStatus: null, trackingNumber: null,
   hasSupplierAllocation: false, hasHalfKitClaim: false, hasRefund: false, hasActiveRefund: false, hasAttachedRecords: false,
   hasAdditions: false, ...overrides,
+  delivery: overrides.delivery ?? { shippingAddress: "10 Example Road", shippingCountry: "GB", deliveryMethod: "Post" },
 });
 const other = (overrides: Partial<CombineOrderFacts> = {}) => order({ id: "B", code: "101", telegramUsername: "member", ...overrides });
 
@@ -40,6 +41,30 @@ describe("planCombine", () => {
 
   it("links when the other order has attached records that cannot move", () => {
     expect(planCombine(order(), other({ hasAttachedRecords: true })).mode).toBe("link");
+  });
+
+  it.each(["shippingAddress", "shippingName", "shippingCountry", "shippingPostcode", "shippingPhone",
+    "shippingEmail", "deliveryMethod", "deliveryMethodId", "countryLegId", "reshipperUsername",
+    "routingType", "reshipperHubCountry", "inpostQrCode", "royalMailQrCode"])(
+    "links instead of discarding different %s details", field => {
+      const kept = order();
+      const moving = other({ delivery: { ...kept.delivery, [field]: "Different destination or label" } });
+      expect(planCombine(kept, moving)).toMatchObject({ mode: "link" });
+      expect(planCombine(kept, moving).reasons.join(" ")).toMatch(/delivery/i);
+    },
+  );
+
+  it("compares saved QR maps independently of key order", () => {
+    expect(planCombine(order({ delivery: { qrCodes: { a: "A", b: "B" } } }),
+      other({ delivery: { qrCodes: { b: "B", a: "A" } } })).mode).toBe("merge");
+    expect(planCombine(order({ delivery: { qrCodes: { a: "A" } } }),
+      other({ delivery: { qrCodes: { a: "B" } } })).mode).toBe("link");
+  });
+
+  it("links when either delivery snapshot is unavailable", () => {
+    const kept = order();
+    delete kept.delivery;
+    expect(planCombine(kept, other()).mode).toBe("link");
   });
 
   it("will not fold a paid order into an unpaid one, and says which way round to do it", () => {
@@ -132,6 +157,14 @@ describe("mergeLineItems", () => {
   it("handles half quantities", () => {
     const plan = mergeLineItems([line("K1", "P1", "0.5", "70.00")], [line("O1", "P1", "1.5", "70.00")]);
     expect(plan.updates).toEqual([{ id: "K1", quantity: "2.00", lineTotal: "140.00" }]);
+  });
+
+  it("never collapses custom products with empty IDs, even at the same price", () => {
+    const plan = mergeLineItems(
+      [{ ...line("K1", "", "1", "10"), productName: "Custom item A" }],
+      [{ ...line("O1", "", "1", "10"), productName: "Custom item B" }],
+    );
+    expect(plan).toEqual({ updates: [], move: ["O1"], remove: [] });
   });
 });
 

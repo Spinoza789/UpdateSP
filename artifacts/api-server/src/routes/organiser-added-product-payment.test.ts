@@ -36,12 +36,16 @@ vi.mock("@workspace/db", async () => {
       const query: any = {
         set(v: any) { values = v; state.updates.push({ table, values }); return query; },
         where() { return query; },
-        returning() {
-          return Promise.resolve([{
+        returning(fields?: Record<string, unknown>) {
+          const row = {
             id: "O1", code: "GB-1", status: "Submitted", paymentStatus: "confirmed", adminNotes: null, trackingNumber: null,
             paymentTxHash: null, grandTotal: values.grandTotal ?? "100.00", productSubtotal: values.productSubtotal ?? "100.00",
             amountDue: values.amountDue ?? "0.00", balancePaymentStatus: values.balancePaymentStatus ?? null,
-          }]);
+            trackingNumbers: null, paymentTxHashes: null, ...values,
+          };
+          return Promise.resolve([fields
+            ? Object.fromEntries(Object.keys(fields).map(key => [key, row[key as keyof typeof row]]))
+            : row]);
         },
         then(resolve: any, reject: any) { return Promise.resolve([]).then(resolve, reject); },
       };
@@ -186,6 +190,22 @@ describe("organiser order edit: payment request for added products", () => {
     const result = await edit({ mode: "products" });
     expect(result.status).toBe(409);
     expect(state.updates).toHaveLength(0);
+  });
+});
+
+describe("organiser section save response", () => {
+  it("returns all saved transaction references so the UI can retain them", async () => {
+    state.selects.orders = [[order()], [order()]];
+    const result = await call("PATCH", "/organiser/group-buys/G/orders/O1", { paymentTxHashes: ["tx-1", "tx-2"] });
+    expect(result.status).toBe(200);
+    expect(result.body.order.paymentTxHashes).toEqual(["tx-1", "tx-2"]);
+  });
+
+  it("returns the saved tracking array, not only its first number", async () => {
+    state.selects.orders = [[order()], [order()]];
+    const result = await call("PATCH", "/organiser/group-buys/G/orders/O1", { trackingNumbers: ["TRACK1", "TRACK2"] });
+    expect(result.status).toBe(200);
+    expect(result.body.order.trackingNumbers).toEqual(["TRACK1", "TRACK2"]);
   });
 });
 
