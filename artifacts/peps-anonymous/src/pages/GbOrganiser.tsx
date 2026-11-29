@@ -18,7 +18,7 @@ import { OnwardDeliveryReadonly } from "@/components/onward-delivery/OnwardDeliv
 import { parseVendorShippingAmount } from "@/lib/vendor-shipping-settings";
 import { normalizeShippingCountry } from "@/lib/country-shipping-options";
 import { compareOrderAmounts } from "@/lib/order-amount-sort";
-import { GbMultipleOrderBadge, GbMultipleOrderNotice } from "@/components/GbMultipleOrders";
+import { GbMultipleOrderBadge } from "@/components/GbMultipleOrders";
 import { GroupBuyStockControls } from "@/components/GroupBuyStockControls";
 import { GroupBuyBulkKitFeeControls } from "@/components/GroupBuyBulkKitFeeControls";
 import { GroupBuyHalfKitFeeToggle } from "@/components/GroupBuyHalfKitFeeToggle";
@@ -39,6 +39,7 @@ import {
   MessageSquare, Search, UserCheck, Save, Copy, Settings, Shield, Calculator,
   ArrowUp, ArrowDown, Eye, EyeOff, TestTube, List, Columns3, GripVertical,
   SlidersHorizontal,
+  Flag,
 } from "lucide-react";
 import ShippingSplitTab from "./ShippingSplitTab";
 import { CoaRequests } from "@/components/admin/CoaRequests";
@@ -242,6 +243,9 @@ interface OrgOrder {
   hasInpostQr?: boolean;
   /** The added products behind the outstanding balance, when the organiser requested payment for them. */
   balanceItems?: Array<{ name: string; quantity: number; amount: number }>;
+  /** Organiser's own flag: when it was set (null = not flagged) and an optional staff-only note. */
+  flaggedAt?: string | null;
+  flagNote?: string | null;
   royalMailQrCode?: string | null;
   trackingNumbers?: string[] | null;
   paymentTxHashes?: string[] | null;
@@ -7663,6 +7667,29 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     if (next.has(orderId)) next.delete(orderId); else next.add(orderId);
     return next;
   });
+  // Flagging: the organiser's own "come back to this" marker, with an optional staff-only note.
+  const [flagDrafts, setFlagDrafts] = useState<Record<string, string>>({});
+  const [flagBusy, setFlagBusy] = useState<Record<string, boolean>>({});
+  const [flagError, setFlagError] = useState<Record<string, string>>({});
+  const saveFlag = async (orderId: string, flagged: boolean, note?: string) => {
+    setFlagBusy(prev => ({ ...prev, [orderId]: true }));
+    setFlagError(prev => ({ ...prev, [orderId]: "" }));
+    try {
+      const res = await fetch(`/api/organiser/group-buys/${gb.id}/orders/${orderId}/flag`, {
+        method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ flagged, note: note ?? "" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "The flag could not be saved.");
+      setOrders(prev => prev.map(order => order.id === orderId ? { ...order, flaggedAt: data.flaggedAt ?? null, flagNote: data.flagNote ?? null } : order));
+      setFlagDrafts(prev => { const next = { ...prev }; delete next[orderId]; return next; });
+    } catch (error) {
+      setFlagError(prev => ({ ...prev, [orderId]: error instanceof Error ? error.message : "The flag could not be saved." }));
+    } finally {
+      setFlagBusy(prev => ({ ...prev, [orderId]: false }));
+    }
+  };
+
   // Combining two of one customer's orders: preview first (nothing written), then confirm.
   type CombinePlanView = { mode: "merge" | "link"; reasons: string[]; kept: { code: string; total: number }; other: { code: string; total: number } };
   const [combine, setCombine] = useState<{ keptId: string; otherId: string; loading: boolean; plan?: CombinePlanView; error?: string; acknowledged?: boolean } | null>(null);
@@ -7712,9 +7739,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
   };
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [orders, setOrders] = useState<OrgOrder[]>([]);
-  const [multipleOnly, setMultipleOnly] = useState(false);
   const reviewOrders = useMemo(() => annotateCompleteGbOrderCounts(orders), [orders]);
-  const multiplePeople = new Set(reviewOrders.filter(isMultipleGbOrder).map(o => o.telegramUsername.trim().replace(/^@+/, "").toLowerCase())).size;
   const [loading, setLoading] = useState(true);
   const [editOpen, setEditOpen] = useState<Set<string>>(new Set());
   const [orderScreenshots, setOrderScreenshots] = useState<Record<string, string | null | "loading">>({});
@@ -7753,7 +7778,6 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
   const [oosSubmitting, setOosSubmitting] = useState(false);
   const [selectedOrderIds, setSelectedOrderIds] = useState<Set<string>>(new Set());
   useEffect(() => {
-    setMultipleOnly(false);
     setDispatchFilter("all");
     setSelectedOrderIds(new Set());
     setPage(1);
@@ -8416,6 +8440,9 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     : filter === "pending_confirmation" ? reviewOrders.filter(o => o.paymentStatus === "pending_confirmation")
     : filter === "test-payments" ? reviewOrders.filter(matchesTestPayment)
     : filter === "cancelled_refunded" ? reviewOrders.filter(matchesCancelledOrRefunded)
+    : filter === "owing" ? reviewOrders.filter(o => (o.amountDue > 0 && o.balancePaymentStatus !== "confirmed" && o.balancePaymentStatus !== "waived"))
+    : filter === "multiple" ? reviewOrders.filter(o => isMultipleGbOrder(o))
+    : filter === "flagged" ? reviewOrders.filter(o => !!o.flaggedAt)
     : reviewOrders.filter(o => o.status.toLowerCase() === filter);
 
   // How many orders each status tab holds (same rules as the filter above).
@@ -8425,6 +8452,9 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     : id === "pending_confirmation" ? reviewOrders.filter(o => o.paymentStatus === "pending_confirmation").length
     : id === "test-payments" ? reviewOrders.filter(matchesTestPayment).length
     : id === "cancelled_refunded" ? reviewOrders.filter(matchesCancelledOrRefunded).length
+    : id === "owing" ? reviewOrders.filter(o => (o.amountDue > 0 && o.balancePaymentStatus !== "confirmed" && o.balancePaymentStatus !== "waived")).length
+    : id === "multiple" ? reviewOrders.filter(o => isMultipleGbOrder(o)).length
+    : id === "flagged" ? reviewOrders.filter(o => !!o.flaggedAt).length
     : reviewOrders.filter(o => o.status.toLowerCase() === id).length;
 
   const baseFiltered = paymentMethodFilter === "all"
@@ -8479,8 +8509,8 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
         o.grandTotal.toFixed(2).includes(q)
       )
     : sortedDateFiltered;
-  const filteredOrders = searchFilteredOrders.filter(o => (!multipleOnly || isMultipleGbOrder(o))
-    && supplierBatches.matches(o.id) && matchesOrderDispatchStatus(o.status, dispatchFilter));
+  const filteredOrders = searchFilteredOrders.filter(o =>
+    supplierBatches.matches(o.id) && matchesOrderDispatchStatus(o.status, dispatchFilter));
   useEffect(() => {
     setSelectedOrderIds(current => {
       const next = visibleOrderSelection(current, filteredOrders);
@@ -8681,98 +8711,113 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
 
         {/* Create Order form */}
         <AnimatePresence>
-          {showCreateOrder && (
-            <motion.div initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} className="mt-3 rounded-2xl p-4 space-y-3" style={{ background: "var(--t-surface)", border: "1.5px solid var(--t-blue-15, rgba(27,58,122,0.2))" }}>
-              <div className="flex items-center justify-between">
-                <p className="text-xs font-bold uppercase tracking-widest" style={{ color: "var(--t-muted)" }}>Create Order</p>
-                <button onClick={() => setShowCreateOrder(false)} style={{ color: "var(--t-muted)" }}><X className="w-4 h-4" /></button>
+          {showCreateOrder && (() => {
+            const setLine = (index: number, patch: Partial<{ productName: string; quantity: string; unitPrice: string }>) =>
+              setCreateOrderForm(p => ({ ...p, lineItems: p.lineItems.map((x, idx) => idx === index ? { ...x, ...patch } : x) }));
+            const removeLine = (index: number) => setCreateOrderForm(p => ({ ...p, lineItems: p.lineItems.filter((_, idx) => idx !== index) }));
+            // Adding something already on the order raises its quantity instead of adding a second line.
+            const addLine = (name: string, price: number) => setCreateOrderForm(p => {
+              const existing = p.lineItems.findIndex(x => x.productName === name && (parseFloat(x.unitPrice) || 0) === price);
+              if (existing >= 0) return { ...p, lineItems: p.lineItems.map((x, idx) => idx === existing ? { ...x, quantity: String((parseFloat(x.quantity) || 0) + 1) } : x) };
+              return { ...p, lineItems: [...p.lineItems.filter(x => x.productName.trim()), { productName: name, quantity: "1", unitPrice: price.toFixed(2) }] };
+            });
+            const lines = createOrderForm.lineItems.map((li, index) => ({ li, index })).filter(({ li }) => li.productName.trim());
+            const catalogueNames = new Set(gbProducts.map(p => p.name));
+            const subtotal = lines.reduce((sum, { li }) => sum + (parseFloat(li.quantity) || 0) * (parseFloat(li.unitPrice) || 0), 0);
+            const shipping = parseFloat(createOrderForm.shippingAmount) || 0;
+            return (
+            <motion.div initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} className="oo-create oo-edit" role="group" aria-label="Create order">
+              <div className="oo-edit-head">
+                <p className="oo-edit-title"><Plus className="w-4 h-4" /> Create order</p>
+                <button type="button" className="oo-icon-btn" aria-label="Close create order" onClick={() => setShowCreateOrder(false)}><X className="w-4 h-4" /></button>
               </div>
 
-              {/* Telegram + Shipping */}
-              <div className="grid grid-cols-2 gap-2">
-                <div className="col-span-2 space-y-1">
-                  <p className="text-[11px] font-medium" style={{ color: "var(--t-muted)" }}>Telegram Username *</p>
-                  <input className={inputCls} style={inputStyle} placeholder="@username"
-                    value={createOrderForm.telegramUsername}
-                    onChange={e => setCreateOrderForm(p => ({ ...p, telegramUsername: e.target.value }))} />
-                </div>
-                <div className="space-y-1">
-                  <p className="text-[11px] font-medium" style={{ color: "var(--t-muted)" }}>Shipping ({gb.currency})</p>
-                  <input type="number" min="0" step="0.01" className={inputCls} style={inputStyle} placeholder="0.00"
-                    value={createOrderForm.shippingAmount}
-                    onChange={e => setCreateOrderForm(p => ({ ...p, shippingAmount: e.target.value }))} />
-                </div>
-                <div className="space-y-1">
-                  <p className="text-[11px] font-medium" style={{ color: "var(--t-muted)" }}>Status</p>
-                  <select className={inputCls} style={inputStyle}
-                    value={createOrderForm.status}
-                    onChange={e => setCreateOrderForm(p => ({ ...p, status: e.target.value }))}>
-                    {["Submitted", "Draft", "Processing", "Shipped", "Completed", "Cancelled"].map(s => <option key={s} value={s}>{s}</option>)}
-                  </select>
-                </div>
-              </div>
-
-              {/* Line items */}
-              <div className="space-y-2">
-                <p className="text-[11px] font-bold uppercase tracking-widest" style={{ color: "var(--t-muted)" }}>Products *</p>
-                {createOrderForm.lineItems.map((li, i) => (
-                  <div key={i} className="flex gap-2 items-start rounded-xl p-2" style={{ background: "var(--t-surface2)" }}>
-                    <div className="flex-1 space-y-1.5">
-                      <select className={inputCls + " !py-1.5"} style={{ ...inputStyle, fontSize: 12 }}
-                        value={li.productName}
-                        onChange={e => {
-                          const prod = gbProducts.find(p => p.name === e.target.value);
-                          setCreateOrderForm(p => ({ ...p, lineItems: p.lineItems.map((x, idx) => idx === i ? { ...x, productName: e.target.value, unitPrice: prod ? String(prod.price) : x.unitPrice } : x) }));
-                        }}>
-                        <option value="">Select product…</option>
-                        {gbProducts.filter(p => p.active).map(p => <option key={p.id} value={p.name}>{p.name} — {gb.currency}{Number(p.price).toFixed(2)}</option>)}
+              <div className="oo-create-grid">
+                <section className="oo-section oo-section--customer" aria-label="Customer">
+                  <h3 className="oo-section-title">Customer</h3>
+                  <div className="oo-create-fields">
+                    <label className="oo-field oo-create-wide">
+                      <span>Telegram username *</span>
+                      <input type="text" placeholder="@username" autoComplete="off"
+                        value={createOrderForm.telegramUsername}
+                        onChange={e => setCreateOrderForm(p => ({ ...p, telegramUsername: e.target.value }))} />
+                    </label>
+                    <label className="oo-field">
+                      <span>Shipping ({gb.currency})</span>
+                      <input type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00"
+                        value={createOrderForm.shippingAmount}
+                        onChange={e => setCreateOrderForm(p => ({ ...p, shippingAmount: e.target.value }))} />
+                    </label>
+                    <label className="oo-field">
+                      <span>Status</span>
+                      <select value={createOrderForm.status} onChange={e => setCreateOrderForm(p => ({ ...p, status: e.target.value }))}>
+                        {["Submitted", "Draft", "Processing", "Shipped", "Completed", "Cancelled"].map(s => <option key={s} value={s}>{s}</option>)}
                       </select>
-                      <div className="flex gap-1.5">
-                        <input type="number" min="0.5" step="0.5" className={inputCls + " !py-1"} style={{ ...inputStyle, fontSize: 12, width: 72 }} placeholder="Qty"
-                          value={li.quantity}
-                          onChange={e => setCreateOrderForm(p => ({ ...p, lineItems: p.lineItems.map((x, idx) => idx === i ? { ...x, quantity: e.target.value } : x) }))} />
-                        <input type="number" min="0" step="0.01" className={inputCls + " !py-1 flex-1"} style={{ ...inputStyle, fontSize: 12 }} placeholder={`Unit price (${gb.currency})`}
-                          value={li.unitPrice}
-                          onChange={e => setCreateOrderForm(p => ({ ...p, lineItems: p.lineItems.map((x, idx) => idx === i ? { ...x, unitPrice: e.target.value } : x) }))} />
-                      </div>
-                    </div>
-                    <button className="mt-1 p-1" style={{ color: "var(--t-muted)" }} onClick={() => setCreateOrderForm(p => ({ ...p, lineItems: p.lineItems.filter((_, idx) => idx !== i) }))}>
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    </label>
                   </div>
-                ))}
-                <button className="w-full h-8 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5" style={{ background: "var(--t-surface2)", border: "1px dashed var(--t-border)", color: "var(--t-muted)" }}
-                  onClick={() => setCreateOrderForm(p => ({ ...p, lineItems: [...p.lineItems, { productName: "", quantity: "1", unitPrice: "" }] }))}>
-                  <Plus className="w-3.5 h-3.5" /> Add item
-                </button>
+                </section>
+
+                <section className="oo-section oo-edit-items" aria-label="Items">
+                  <h3 className="oo-section-title"><span>Items * <small style={{ marginLeft: 6 }}>{lines.length} added</small></span></h3>
+                  <div className="oo-create-lines">
+                    {lines.length === 0 && <p className="oo-create-empty">No items yet. Search this group buy's products below, or type a custom product.</p>}
+                    {lines.map(({ li, index }) => {
+                      const quantity = parseFloat(li.quantity) || 0;
+                      const lineTotal = quantity * (parseFloat(li.unitPrice) || 0);
+                      return (
+                        <div key={index} className="oo-edit-line flex items-center gap-3 px-3 py-2">
+                          <div className="flex-1 min-w-0">
+                            <span className="text-xs font-medium truncate block" style={{ color: "var(--t-text)" }}>
+                              {li.productName}
+                              {!catalogueNames.has(li.productName) && <span className="oo-pill oo-pill--info oo-pill--plain" style={{ marginLeft: 6 }}>Custom</span>}
+                            </span>
+                          </div>
+                          <label className="oo-create-price">
+                            <span>×</span>
+                            <input type="number" min="0" step="0.01" inputMode="decimal" aria-label={`Price each for ${li.productName} (${gb.currency})`} placeholder="0.00"
+                              value={li.unitPrice} onChange={e => setLine(index, { unitPrice: e.target.value })} />
+                          </label>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button type="button" aria-label={`One fewer ${li.productName}`} onClick={() => { if (quantity - 1 <= 0) removeLine(index); else setLine(index, { quantity: String(quantity - 1) }); }} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>−</button>
+                            <input type="number" min="0.5" step="any" aria-label={`Quantity of ${li.productName}`} value={li.quantity}
+                              onChange={e => setLine(index, { quantity: e.target.value })}
+                              className="w-14 h-6 px-1 text-center text-xs font-mono rounded"
+                              style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-text)", outline: "none" }} />
+                            <button type="button" aria-label={`One more ${li.productName}`} onClick={() => setLine(index, { quantity: String(quantity + 1) })} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>+</button>
+                          </div>
+                          <span className="text-xs font-semibold tabular-nums w-16 text-right shrink-0" style={{ color: "var(--t-text)" }}>{gb.currency} {lineTotal.toFixed(2)}</span>
+                          <button type="button" onClick={() => removeLine(index)} className="w-5 h-5 rounded flex items-center justify-center shrink-0" style={{ background: "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.2)", color: "#DC2626", cursor: "pointer" }} title="Remove" aria-label={`Remove ${li.productName}`}>✕</button>
+                        </div>
+                      );
+                    })}
+                    <div className="oo-picker-wrap">
+                      <OrderProductPicker
+                        products={gbProducts.filter(p => p.active && !lines.some(({ li }) => li.productName === p.name))}
+                        currency={gb.currency} loading={gbProducts.length === 0}
+                        onAdd={productId => { const product = gbProducts.find(p => p.id === productId); if (product) addLine(product.name, Number(product.price)); }}
+                        onAddCustom={item => addLine(item.name, item.unitPrice)} />
+                    </div>
+                  </div>
+                  {(subtotal > 0 || shipping > 0) && (
+                    <dl className="oo-create-sum">
+                      <div><dt>Products</dt><dd>{gb.currency} {subtotal.toFixed(2)}</dd></div>
+                      <div><dt>Shipping</dt><dd>{gb.currency} {shipping.toFixed(2)}</dd></div>
+                      <div className="is-total"><dt>Total</dt><dd>{gb.currency} {(subtotal + shipping).toFixed(2)}</dd></div>
+                    </dl>
+                  )}
+                </section>
               </div>
 
-              {/* Order total preview */}
-              {(() => {
-                const subtotal = createOrderForm.lineItems.reduce((s, li) => s + (parseFloat(li.quantity) || 0) * (parseFloat(li.unitPrice) || 0), 0);
-                const shipping = parseFloat(createOrderForm.shippingAmount) || 0;
-                const total = subtotal + shipping;
-                if (subtotal === 0 && shipping === 0) return null;
-                return (
-                  <div className="rounded-xl px-3 py-2.5 space-y-1 text-xs" style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)" }}>
-                    <p className="text-[10px] font-bold uppercase tracking-widest mb-1.5" style={{ color: "var(--t-subtle)" }}>Summary</p>
-                    <div className="flex justify-between" style={{ color: "var(--t-muted)" }}><span>Products</span><span>{gb.currency} {subtotal.toFixed(2)}</span></div>
-                    <div className="flex justify-between" style={{ color: "var(--t-muted)" }}><span>Shipping</span><span>{gb.currency} {shipping.toFixed(2)}</span></div>
-                    <div className="flex justify-between font-bold pt-1" style={{ color: "var(--t-text)", borderTop: "1px solid var(--t-border)" }}><span>Total</span><span>{gb.currency} {total.toFixed(2)}</span></div>
-                  </div>
-                );
-              })()}
-
-              {createErr && <p className="text-xs font-medium" style={{ color: "#DC2626" }}>{createErr}</p>}
-
-              <div className="flex gap-2">
-                <button className="flex-1 h-9 rounded-xl text-xs font-semibold" style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-muted)" }} onClick={() => setShowCreateOrder(false)}>Cancel</button>
-                <button className="flex-1 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5" style={{ background: "var(--t-blue-deep, #1B3A7A)", color: "white" }} onClick={handleCreateOrder} disabled={creating}>
-                  {creating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <><Check className="w-3.5 h-3.5" /> Create Order</>}
+              <div className="oo-section-save oo-create-foot">
+                {createErr && <p role="alert" className="oo-combine-error">{createErr}</p>}
+                <button type="button" className="oo-btn" onClick={() => setShowCreateOrder(false)}>Cancel</button>
+                <button type="button" className="oo-btn oo-btn--primary" onClick={handleCreateOrder} disabled={creating}>
+                  {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />} Create order
                 </button>
               </div>
             </motion.div>
-          )}
+            );
+          })()}
         </AnimatePresence>
         <div className="oo-stats" aria-label="Order totals">
           <div className="oo-stat"><p className="oo-stat-label">Orders</p><p className="oo-stat-value">{orders.length}</p></div>
@@ -8791,13 +8836,6 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
 
       {/* Order tools: the multiple-orders review and the out-of-stock panel, side by side */}
       <div className={`oo-utility${showOosPanel ? " is-oos-open" : ""}`}>
-      <GbMultipleOrderNotice people={multiplePeople} checked={multipleOnly}
-        onChange={value => {
-          setMultipleOnly(value);
-          setPage(1);
-          setSelectedOrderIds(new Set());
-          setConfirmBulkDelete(false);
-        }} />
       {gb.organiserCanMarkOos !== false && (
       <div className="oo-oos">
         <button
@@ -8981,12 +9019,16 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
       {/* ── Filters: status tabs, search + sort, and a collapsible panel for the rest ── */}
       <div className="oo-card">
         <div className="oo-tabs" role="tablist" aria-label="Filter orders by status">
-          {[{ id: "all", label: "All" }, { id: "paid", label: "Paid" }, { id: "unpaid", label: "Unpaid" }, { id: "pending_confirmation", label: "Pending confirmation" }, { id: "test-payments", label: "Test sent / Test OK" }, { id: "submitted", label: "Submitted" }, { id: "shipped", label: "Shipped" }, { id: "cancelled_refunded", label: "Cancelled / Refunded" }].map(f => {
+          {/* The four colour-coded tabs use the same colours as the stripe on each order. */}
+          {([{ id: "all", label: "All" }, { id: "paid", label: "Paid", tone: "paid" }, { id: "unpaid", label: "Unpaid", tone: "unpaid" },
+            { id: "owing", label: "Owing", tone: "owing" }, { id: "multiple", label: "Multiple orders", tone: "multiple" }, { id: "flagged", label: "Flagged", tone: "flagged" },
+            { id: "pending_confirmation", label: "Pending confirmation" }, { id: "test-payments", label: "Test sent / Test OK" }, { id: "submitted", label: "Submitted" }, { id: "shipped", label: "Shipped" }, { id: "cancelled_refunded", label: "Cancelled / Refunded" }] as { id: string; label: string; tone?: string }[]).map(f => {
             const needsAttention = f.id === "pending_confirmation" && pendingConfirmationCount > 0;
             return (
               <button key={f.id} type="button" role="tab" aria-selected={filter === f.id}
                 className={`oo-tab${needsAttention ? " oo-tab--attention" : ""}`}
                 onClick={() => { setFilter(f.id); setPage(1); }}>
+                {f.tone && <i className="oo-tab-dot" data-tone={f.tone} aria-hidden="true" />}
                 {f.label}
                 <span className="oo-count" data-empty={statusTabCount(f.id) === 0 || undefined}>{statusTabCount(f.id)}</span>
               </button>
@@ -9349,12 +9391,6 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
             </>
           )}
           <span className="oo-spacer" />
-          <ul className="oo-legend" aria-label="Order colour key">
-            <li data-tone="unpaid">Unpaid</li>
-            <li data-tone="owing">Owing</li>
-            <li data-tone="multiple">Multiple orders</li>
-            <li data-tone="paid">Paid</li>
-          </ul>
           <button type="button" className="oo-btn oo-btn--quiet"
             onClick={() => setOpenOrders(allDisplayedOpen ? new Set() : new Set(displayOrders.map(o => o.id)))}>
             {allDisplayedOpen ? "Collapse all" : "Expand all"}
@@ -9544,6 +9580,17 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                   <span>{o.paymentMethod ? pmLabel(o.paymentMethod) : "No method yet"}</span>
                 </div>
                 <div className="oo-tools" onClick={ev => ev.stopPropagation()}>
+                  <button
+                    type="button"
+                    className={`oo-icon-btn oo-flag-btn${o.flaggedAt ? " is-flagged" : ""}`}
+                    disabled={flagBusy[o.id]}
+                    aria-pressed={!!o.flaggedAt}
+                    title={o.flaggedAt ? "Remove flag" : "Flag this order"}
+                    aria-label={o.flaggedAt ? `Remove flag from order ${orderReference(o)}` : `Flag order ${orderReference(o)}`}
+                    onClick={() => saveFlag(o.id, !o.flaggedAt, o.flaggedAt ? "" : flagDrafts[o.id] ?? "")}
+                  >
+                    <Flag className="w-4 h-4" fill={o.flaggedAt ? "currentColor" : "none"} />
+                  </button>
                   {(gb.organiserOrderEditEnabled || gb.organiserCanEditPaymentStatus) ? (
                     <button
                       type="button"
@@ -9570,8 +9617,13 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                     <ChevronDown className="w-4 h-4 oo-chevron" />
                   </button>
                 </div>
-                {(isMultipleGbOrder(o) || o.tip > 0 || o.orderType === "test") && (
+                {(isMultipleGbOrder(o) || o.tip > 0 || o.orderType === "test" || o.flaggedAt) && (
                   <div className="oo-tags">
+                    {o.flaggedAt && (
+                      <span className="oo-tag oo-tag--flag" title={o.flagNote ?? "Flagged for follow-up"}>
+                        <Flag className="w-3 h-3" fill="currentColor" aria-hidden="true" /> Flagged{o.flagNote ? `: ${o.flagNote}` : ""}
+                      </span>
+                    )}
                     <GbMultipleOrderBadge order={o} />
                     {o.orderType === "test" && <span className="oo-tag oo-tag--warn">Test order</span>}
                     {o.tip > 0 && <span className="oo-tag oo-tag--good" title="The customer added a tip to this order">Tip {gb.currency} {o.tip.toFixed(2)}</span>}
@@ -9901,6 +9953,31 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                     </section>
 
                   </div>
+                  <section className={`oo-section oo-section--flag oo-flag-panel${o.flaggedAt ? " is-flagged" : ""}`} aria-label="Flag order">
+                    <h3 className="oo-section-title"><span><Flag className="w-4 h-4" fill={o.flaggedAt ? "currentColor" : "none"} aria-hidden="true" /> {o.flaggedAt ? "Flagged for follow-up" : "Flag this order"}</span></h3>
+                    <div className="oo-flag-body">
+                    <label className="oo-flag-note">
+                      <span>Note for yourself (optional)</span>
+                      <input
+                        type="text" maxLength={500}
+                        placeholder="e.g. waiting on address"
+                        value={flagDrafts[o.id] ?? o.flagNote ?? ""}
+                        onChange={event => setFlagDrafts(prev => ({ ...prev, [o.id]: event.target.value }))}
+                        onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void saveFlag(o.id, true, flagDrafts[o.id] ?? o.flagNote ?? ""); } }}
+                      />
+                    </label>
+                    <div className="oo-flag-actions">
+                      <button type="button" className="oo-btn oo-btn--small" disabled={flagBusy[o.id] || (!!o.flaggedAt && (flagDrafts[o.id] ?? o.flagNote ?? "") === (o.flagNote ?? ""))}
+                        onClick={() => saveFlag(o.id, true, flagDrafts[o.id] ?? o.flagNote ?? "")}>
+                        {o.flaggedAt ? "Save note" : "Flag order"}
+                      </button>
+                      {o.flaggedAt && (
+                        <button type="button" className="oo-btn oo-btn--small oo-btn--quiet" disabled={flagBusy[o.id]} onClick={() => saveFlag(o.id, false)}>Remove flag</button>
+                      )}
+                    </div>
+                    {flagError[o.id] && <p role="alert" className="oo-combine-error" style={{ flexBasis: "100%" }}>{flagError[o.id]}</p>}
+                    </div>
+                  </section>
                 </div>
               )}
 

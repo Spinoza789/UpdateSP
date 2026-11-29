@@ -946,3 +946,160 @@
 .oo-utility .gb-multiple-order-notice > div { flex: 1 1 300px; }
 .oo-utility .gb-multiple-order-notice label { margin-left: auto; }
 @media (max-width: 640px) { .oo-utility .gb-multiple-order-notice label { margin-left: 0; } }
+
+/* Colour-coded status tabs: the same stripe colours as the orders, shown as a marker on the tab. */
+.oo-tab-dot { flex-shrink: 0; width: 5px; height: 18px; border-radius: 3px; background: var(--oo-key, var(--oo-closed)); }
+.oo-tab-dot[data-tone="unpaid"] { --oo-key: var(--oo-unpaid); }
+.oo-tab-dot[data-tone="owing"] { --oo-key: var(--oo-owing); }
+.oo-tab-dot[data-tone="multiple"] { --oo-key: var(--oo-multiple); }
+.oo-tab-dot[data-tone="paid"] { --oo-key: var(--oo-paid); }
+/* On the selected (navy) tab the marker uses the solid colour so it still reads. */
+.oo-tab[aria-selected="true"] .oo-tab-dot[data-tone="unpaid"] { --oo-key: #F87171; }
+.oo-tab[aria-selected="true"] .oo-tab-dot[data-tone="owing"] { --oo-key: #FACC15; }
+.oo-tab[aria-selected="true"] .oo-tab-dot[data-tone="multiple"] { --oo-key: #FB923C; }
+.oo-tab[aria-selected="true"] .oo-tab-dot[data-tone="paid"] { --oo-key: #4ADE80; }
+
+/* ── Flagged orders ── */
+.oo-page { --oo-flag: #7C3AED; }
+:is(.dark, [data-theme="dark"]) .oo-page { --oo-flag: #C4B5FD; }
+.oo-tab-dot[data-tone="flagged"] { --oo-key: color-mix(in srgb, var(--oo-flag) 70%, transparent); }
+.oo-tab[aria-selected="true"] .oo-tab-dot[data-tone="flagged"] { --oo-key: #C4B5FD; }
+.oo-flag-btn.is-flagged { color: var(--oo-flag); }
+.oo-flag-btn.is-flagged:hover { background: color-mix(in srgb, var(--oo-flag) 12%, transparent); }
+.oo-tag--flag { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; color: var(--oo-flag); overflow-wrap: anywhere; }
+.oo-flag-panel {
+  grid-column: 1 / -1; order: 0; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px;
+  padding: 12px 14px; border-radius: 12px; border: 1px dashed var(--oo-line); background: var(--oo-card); color: var(--t-muted);
+}
+.oo-flag-panel > svg { align-self: center; flex-shrink: 0; }
+.oo-flag-panel.is-flagged { border-style: solid; border-color: color-mix(in srgb, var(--oo-flag) 45%, var(--oo-line)); background: color-mix(in srgb, var(--oo-flag) 7%, var(--oo-card)); color: var(--oo-flag); }
+.oo-flag-note { flex: 1 1 260px; display: grid; gap: 5px; min-width: 0; }
+.oo-flag-note span { font-size: 12.5px; font-weight: 650; color: var(--t-text); }
+.oo-flag-panel.is-flagged .oo-flag-note span { color: var(--oo-flag); }
+.oo-flag-note input { width: 100%; height: 36px; padding: 0 10px; border-radius: 10px; font-size: 13.5px; background: var(--oo-card); color: var(--t-text); border: 1px solid var(--oo-line); outline: none; }
+.oo-flag-note input:focus { border-color: var(--oo-flag); box-shadow: 0 0 0 3px color-mix(in srgb, var(--oo-flag) 16%, transparent); }
+.oo-flag-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.oo-flag-actions .oo-btn--small { min-height: 36px; }
+@media (pointer: coarse) { .oo-flag-note input { height: 44px; } .oo-flag-actions .oo-btn--small { min-height: 44px; } }
+@container oo-list (min-width: 760px) { .oo-cols, .oo-row { grid-template-columns: 22px minmax(120px, .9fr) minmax(190px, 1.6fr) minmax(150px, 1fr) minmax(150px, 1.1fr) minmax(120px, auto) 118px; } }
+@container oo-list (min-width: 1150px) { .oo-cols, .oo-row { grid-template-columns: 22px minmax(120px, .8fr) minmax(220px, 2fr) minmax(170px, 1.1fr) minmax(150px, 1fr) minmax(120px, auto) 118px; } }
+
+/* ══ Phones: stat cards in one swipeable row ══ */
+@media (max-width: 640px) {
+  .oo-stats {
+    display: flex; gap: 8px; overflow-x: auto; scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none; margin-inline: -10px; padding-inline: 10px; scroll-padding-inline: 10px;
+  }
+  .oo-stats::-webkit-scrollbar { display: none; }
+  .oo-stat { flex: 0 0 auto; min-width: 132px; scroll-snap-align: start; padding: 10px 14px; }
+  .oo-stat-label { white-space: nowrap; }
+  .oo-stat-value { white-space: nowrap; font-size: 19px; }
+}
+
+/* ══ Phones: compact order card — customer + total on one line, payment + order status on one line ══ */
+@container oo-list (max-width: 759.98px) {
+  .oo-row {
+    --oo-fs-ref: 15px; --oo-fs-name: 14px; --oo-fs-meta: 12.5px; --oo-fs-total: 16px; --oo-fs-pill: 12px; --oo-fs-note: 12.5px;
+    grid-template-areas:
+      "check ref      tools"
+      ".     customer total"
+      ".     payment  status"
+      ".     tags     tags";
+    padding: 10px 12px; gap: 6px 10px;
+  }
+  .oo-ref { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+  .oo-avatar { width: 30px; height: 30px; font-size: 13px; }
+  .oo-customer { gap: 9px; }
+  .oo-customer-text b, .oo-customer-text .oo-meta { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
+  .oo-total { display: grid; justify-items: end; gap: 0; padding-top: 0; border-top: 0; text-align: right; align-self: center; }
+  .oo-total strong { white-space: nowrap; }
+  .oo-cell { gap: 4px 8px; }
+  .oo-cell-label { display: none; }
+  .oo-cell--status { justify-self: end; align-self: start; }
+  .oo-row .oo-pill { min-height: 22px; padding: 2px 9px; }
+  .oo-tags { padding-top: 0; }
+}
+
+/* ══ Flag section: sits at the bottom of the opened order, under a red title ══ */
+.oo-section--flag { --oo-sec: #B91C1C; }
+.oo-flag-panel, .oo-flag-panel.is-flagged {
+  order: 99; display: grid; gap: 10px; align-items: stretch; padding: 14px; border: 1px solid color-mix(in srgb, var(--oo-sec) 35%, var(--oo-line)); background: var(--oo-card); color: var(--t-text);
+}
+.oo-section--flag > .oo-section-title span { display: inline-flex; align-items: center; gap: 8px; }
+.oo-flag-body { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px; }
+.oo-flag-panel.is-flagged .oo-flag-note span { color: var(--t-text); }
+
+/* ══ Item editor: name and quantity share a row; price and line total sit underneath ══ */
+@container oo-list (max-width: 619.98px) {
+  .oo-edit-line {
+    display: grid !important; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 2px 8px; padding: 8px 10px !important;
+  }
+  .oo-edit-line > :nth-child(1) { grid-area: 1 / 1; min-width: 0; }
+  .oo-edit-line > :nth-child(2) { grid-area: 2 / 1; font-size: 12px; }
+  .oo-edit-line > :nth-child(3) { grid-area: 1 / 2; gap: 4px; }
+  .oo-edit-line > :nth-child(4) { grid-area: 2 / 2; margin: 0; width: auto; text-align: right; font-size: 12.5px; }
+  .oo-edit-line > :nth-child(5) { grid-area: 1 / 3 / span 2; }
+  .oo-edit-line > :first-child .truncate, .oo-edit-line > span:first-child { font-size: 13.5px; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
+  .oo-edit-line button { width: 30px; height: 30px; }
+  .oo-edit-line input { height: 30px; width: 2.9rem; }
+}
+/* Phones: order status beside the customer, total beside the payment line; long usernames may use two lines. */
+@container oo-list (max-width: 759.98px) {
+  .oo-row {
+    grid-template-areas:
+      "check ref      tools"
+      ".     customer status"
+      ".     payment  total"
+      ".     tags     tags";
+  }
+  .oo-customer-text b { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .oo-cell--status { align-self: center; }
+  .oo-total { align-self: start; }
+}
+@container oo-list (max-width: 619.98px) { .oo-page .oo-edit .oo-edit-line input { height: 30px !important; min-height: 0 !important; padding-block: 0 !important; } }
+
+/* ══ Create order: same sections, fields and product search as editing an order ══ */
+.oo-create {
+  container-type: inline-size; container-name: oo-list;
+  margin-top: 4px; border-radius: 14px; border: 1px solid var(--oo-line); background: var(--oo-card);
+}
+.oo-create .oo-edit-head { align-items: center; }
+.oo-create-grid { display: grid; gap: 12px; align-items: start; }
+@container oo-list (min-width: 860px) { .oo-create-grid { grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); gap: 16px; } }
+.oo-create-fields { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.oo-create-wide { grid-column: 1 / -1; }
+.oo-create .oo-field :is(input, select) {
+  width: 100%; height: 40px; padding: 0 12px; border-radius: 10px; font-size: 13.5px; font-weight: 500;
+  background: var(--oo-card); color: var(--t-text); border: 1px solid var(--oo-line); outline: none;
+}
+.oo-create-lines { border-radius: 12px; border: 1px solid var(--oo-line); overflow: hidden; }
+.oo-create-lines .oo-edit-line { border-bottom: 1px solid var(--oo-line); }
+.oo-create-lines .oo-picker-wrap { border-top: 0; }
+.oo-create-empty { margin: 0; padding: 14px 12px; font-size: 13px; color: var(--t-muted); border-bottom: 1px solid var(--oo-line); }
+.oo-create-price { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--t-muted); }
+.oo-page .oo-create .oo-create-price input {
+  width: 5rem; height: 30px !important; min-height: 0 !important; padding: 0 8px; border-radius: 8px; font-size: 12.5px; text-align: right;
+  font-variant-numeric: tabular-nums; background: var(--oo-card); color: var(--t-text); border: 1px solid var(--oo-line); outline: none;
+}
+.oo-create :is(.oo-field, .oo-create-price) input:focus, .oo-create .oo-field select:focus { border-color: var(--t-blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--t-blue) 18%, transparent); }
+.oo-create-sum { margin: 0; display: grid; gap: 5px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--t-text) 3%, var(--oo-card)); font-size: 13px; color: var(--t-muted); }
+.oo-create-sum > div { display: flex; justify-content: space-between; gap: 12px; }
+.oo-create-sum dd { margin: 0; font-variant-numeric: tabular-nums; }
+.oo-create-sum .is-total { padding-top: 7px; border-top: 1px solid var(--oo-line); font-size: 14.5px; font-weight: 700; color: var(--t-text); }
+.oo-create-foot { border-top: 1px solid var(--oo-line); }
+.oo-create-foot .oo-btn { min-height: 40px; padding-inline: 16px; }
+@media (pointer: coarse) { .oo-create .oo-field :is(input, select) { height: 44px; } .oo-create-foot .oo-btn { min-height: 44px; flex: 1 1 140px; justify-content: center; } }
+:is(.dark, [data-theme="dark"]) .oo-create :is(input, select) { color-scheme: dark; }
+.oo-create-grid > .oo-section { order: 0; min-width: 0; }
+/* Create order lines always use the two-row layout: name + quantity, then price each + line total. */
+.oo-create .oo-edit-line {
+  display: grid !important; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 4px 10px; padding: 8px 10px !important;
+}
+.oo-create .oo-edit-line > :nth-child(1) { grid-area: 1 / 1; min-width: 0; flex: none; }
+.oo-create .oo-edit-line > :nth-child(2) { grid-area: 2 / 1; }
+.oo-create .oo-edit-line > :nth-child(3) { grid-area: 1 / 2; gap: 4px; }
+.oo-create .oo-edit-line > :nth-child(4) { grid-area: 2 / 2; margin: 0; width: auto; text-align: right; font-size: 12.5px; }
+.oo-create .oo-edit-line > :nth-child(5) { grid-area: 1 / 3 / span 2; }
+.oo-create .oo-edit-line > :first-child .truncate { font-size: 13.5px; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
+.oo-page .oo-create .oo-edit-line > :nth-child(3) input { height: 30px !important; min-height: 0 !important; width: 3rem; padding-block: 0 !important; }
+.oo-create .oo-edit-line button { width: 30px; height: 30px; }

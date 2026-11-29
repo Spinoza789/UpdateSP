@@ -2443,6 +2443,8 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
       balanceTxHash: (ordersTable as any).balanceTxHash,
       balancePaymentStatus: (ordersTable as any).balancePaymentStatus,
       balanceConfirmedAt: ordersTable.balanceConfirmedAt,
+      flaggedAt: ordersTable.organiserFlaggedAt,
+      flagNote: ordersTable.organiserFlagNote,
     })
     .from(ordersTable)
     .where(and(...whereConditions as [any, any]))

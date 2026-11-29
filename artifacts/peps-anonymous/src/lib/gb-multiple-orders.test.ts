@@ -30,12 +30,14 @@ describe("original organiser multiple-order highlighting", () => {
     expect(annotateCompleteGbOrderCounts(orders.filter((_, i) => i !== 1)).filter(isMultipleGbOrder)).toHaveLength(0);
     expect(annotateCompleteGbOrderCounts(orders.map((o, i) => i === 1 ? { ...o, status: "Cancelled" } : o)).filter(isMultipleGbOrder)).toHaveLength(0);
   });
-  it("wires the warning, filter and badges into the original organiser Orders tab", () => {
+  it("wires the multiple-orders tab and badges into the original organiser Orders tab", () => {
     const source = readFileSync(new URL("../pages/GbOrganiser.tsx", import.meta.url), "utf8");
     const tab = source.split("function OrdersTab({ gb }")[1]?.split("\nfunction ")[0] ?? "";
     expect(tab).toContain("annotateCompleteGbOrderCounts(orders)");
-    expect(tab).toContain("<GbMultipleOrderNotice");
+    // The separate warning box was replaced by a "Multiple orders" status tab.
+    expect(tab).not.toContain("<GbMultipleOrderNotice");
     expect(tab).toContain("<GbMultipleOrderBadge order={o}");
-    expect(tab).toContain("!multipleOnly || isMultipleGbOrder(o)");
+    expect(tab).toContain('{ id: "multiple", label: "Multiple orders", tone: "multiple" }');
+    expect(tab).toContain('filter === "multiple" ? reviewOrders.filter(o => isMultipleGbOrder(o))');
   });
 });

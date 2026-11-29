@@ -144,6 +144,9 @@ export const ordersTable = pgTable("orders", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow().$onUpdate(() => new Date()),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
   deletedBy: text("deleted_by"), // 'admin' | 'customer' | 'leave_gb'
+  // Organiser's own "come back to this order" marker. Set = flagged; the note is staff-only.
+  organiserFlaggedAt: timestamp("organiser_flagged_at", { withTimezone: true }),
+  organiserFlagNote: text("organiser_flag_note"),
   // ── Routing (Task #11) ─────────────────────────────────────────────────────
   // routingType: 'direct' = ship direct to customer address;
   //              'reshipper' = ship to reshipper hub;
