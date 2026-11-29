@@ -165,5 +165,5 @@ export function OrderDispatchFilter({ value, onChange }: { value: DispatchStatus
 export function OrderBatchBadge({ model, orderId }: { model: ReturnType<typeof useOrderBatches>; orderId: string }) {
   const label = model.labels.get(orderId);
   return label ? <span className="inline-flex rounded-md px-2 py-0.5 text-[10px] font-semibold break-words"
-    style={{background:"rgba(45,107,204,.12)",color:"var(--t-blue, #2D6BCC)"}}>{label}</span> : null;
+    style={{background:"light-dark(rgba(45,107,204,.12), rgba(147,197,253,.16))",color:"light-dark(#1D4ED8, #BFDBFE)"}}>{label}</span> : null;
 }

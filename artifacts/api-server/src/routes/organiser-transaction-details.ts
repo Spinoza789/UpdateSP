@@ -27,20 +27,25 @@ router.get("/organiser/group-buys/:gbId/orders/:orderId/transaction-details", re
       paymentCryptoNetwork: ordersTable.paymentCryptoNetwork, balanceCryptoQuote: ordersTable.balanceCryptoQuote,
     }).from(ordersTable).where(and(eq(ordersTable.id, orderId), eq(ordersTable.groupBuyId, gbId), isNull(ordersTable.deletedAt)));
     if (!order) { res.status(404).json({ error: "Order not found." }); return; }
+    // A settled AnonPay payment is stored as "anonpay:<session>|<payout hash>"; the
+    // payout hash is that order's recorded on-chain transfer, so it may be looked up.
+    const recordedHash = (value: unknown) => typeof value !== "string" ? value
+      : value.startsWith("anonpay:") && value.includes("|") ? value.slice(value.indexOf("|") + 1) : value;
     const key = (value: string) => network === "Ethereum" ? value.trim().toLowerCase() : value.trim();
     const recorded = [order.paymentTxHash, ...(Array.isArray(order.paymentTxHashes) ? order.paymentTxHashes : []),
-      order.testPaymentTxHash, order.balanceTxHash].some(value => typeof value === "string" && key(value) === key(txid));
+      order.testPaymentTxHash, order.balanceTxHash].map(recordedHash).some(value => typeof value === "string" && key(value) === key(txid));
     if (!recorded) { res.status(404).json({ error: "Transaction not recorded on this order." }); return; }
-    const primary = [order.paymentTxHash, ...(order.paymentTxHashes ?? []), order.testPaymentTxHash]
+    const primary = [order.paymentTxHash, ...(order.paymentTxHashes ?? []), order.testPaymentTxHash].map(recordedHash)
       .some(value => typeof value === "string" && key(value) === key(txid));
     const quote = order.balanceCryptoQuote && typeof order.balanceCryptoQuote === "object"
       ? order.balanceCryptoQuote as Record<string, unknown> : null;
     const hint = primary ? order.paymentCryptoNetwork : quote?.network;
     if (hint) {
-      const normalized = String(hint).toLowerCase().replace(/[\s_-]/g, "");
+      // Labels vary ("ERC-20", "ERC-20 (Ethereum)"), so compare letters and digits only.
+      const normalized = String(hint).toLowerCase().replace(/[^a-z0-9]/g, "");
       const supported = network === "Ethereum"
-        ? ["eth", "ethereum", "erc20", "ethereummainnet", "eth(erc20)", "ethereum(erc20)"]
-        : ["sol", "solana", "spl", "solanamainnet", "solana(spl)"];
+        ? ["eth", "ethereum", "erc20", "ethereummainnet", "etherc20", "erc20eth", "ethereumerc20", "erc20ethereum"]
+        : ["sol", "solana", "spl", "solanamainnet", "solanaspl", "splsolana", "solspl"];
       if (!supported.includes(normalized)) {
         res.status(400).json({ error: "This payment's recorded network is not supported by the Ethereum/Solana lookup." }); return;
       }

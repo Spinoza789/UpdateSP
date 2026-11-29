@@ -64,6 +64,12 @@ export const SAMPLE_GBS: SampleGB[] = [
 ];
 
 // Currency formatter matching the app's conventions.
+/** Order amounts in the order's own currency; codes without a symbol (e.g. USDT) are spelled out. */
+export function fmtOrderMoney(amount: number, currency?: string | null): string {
+  const code = currency || "GBP";
+  return ["GBP", "EUR", "USD"].includes(code) ? fmtMoney(amount, code) : `${code} ${fmtMoney(amount, code)}`;
+}
+
 export function fmtMoney(amount: number, currency: string): string {
   const symbol = currency === "GBP" ? "£" : currency === "EUR" ? "€" : currency === "USD" ? "$" : "";
   const digits = Number.isInteger(amount) ? 0 : 2;

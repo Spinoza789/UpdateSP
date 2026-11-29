@@ -36,11 +36,16 @@ export function toApiOrderPatch(
   if (previous.trackingNumber !== next.trackingNumber) patch.trackingNumber = next.trackingNumber ?? null;
   if (previous.paymentProof?.value !== next.paymentProof?.value) patch.paymentTxHash = next.paymentProof?.value ?? null;
   if (editableProductsChanged(previous, next)) {
-    patch.lineItemUpdates = next.products.map(product => ({
-      id: product.id,
-      productId: product.productId,
-      quantity: product.quantity,
-    }));
+    // Rows need a server line id (existing) or a catalogue product id (added);
+    // anything else cannot be saved by the server.
+    patch.lineItems = next.products
+      .filter(product => product.id || product.productId)
+      .map(product => ({
+        id: product.id,
+        productId: product.productId,
+        quantity: product.quantity,
+      }));
+    if (next.requestPayment) patch.requestPayment = next.requestPayment;
   }
   return patch;
 }

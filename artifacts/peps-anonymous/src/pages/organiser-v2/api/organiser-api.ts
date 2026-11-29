@@ -585,6 +585,13 @@ export function createOrganiserApi(fetcher: typeof fetch = fetch) {
     const rows = await request<ApiOrganiserOrder[]>(`/organiser/group-buys/${encodeURIComponent(groupBuyId)}/orders`);
     return rows.map(mapApiOrder);
   },
+  bulkAddProduct: (groupBuyId: string, body: {
+    orderIds: string[]; productId: string; quantity: number;
+    requestPayment?: { mode: "products" } | { mode: "custom"; amount: number };
+  }) => request<{ added: number; skipped: number; productName: string; paymentRequested?: number }>(
+    `/organiser/group-buys/${encodeURIComponent(groupBuyId)}/orders/bulk-add-product`,
+    { method: "POST", body },
+  ),
   updateOrder: (groupBuyId: string, orderId: string, body: Record<string, unknown>) => request(
     `/organiser/group-buys/${encodeURIComponent(groupBuyId)}/orders/${encodeURIComponent(orderId)}`,
     { method: "PATCH", body },

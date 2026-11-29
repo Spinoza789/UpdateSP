@@ -52,6 +52,10 @@ test("inline accordion retains full payment and delivery information", () => {
   // Delivery section
   assert.match(compact, /shippingOption/);
   assert.match(compact, /trackingNumber/);
-  // Items section
-  assert.match(compact, /orders-compact-detail-item/);
+  // Items section: one row per product, then the order total
+  assert.match(compact, /order\.products\.map/);
+  assert.match(compact, /className=\{`oo-line/);
+  assert.match(compact, /fmtOrderMoney\(order\.total, order\.currency\)/);
+  // Blockchain details are always present, even when no transaction is recorded
+  assert.match(compact, /<OrderTransactionEvidence[^>]*showEmpty/);
 });

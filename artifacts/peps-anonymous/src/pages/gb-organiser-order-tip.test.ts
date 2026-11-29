@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const source = readFileSync(new URL("./GbOrganiser.tsx", import.meta.url), "utf8");
-const breakdownStart = source.indexOf("{/* Items — always visible */}");
-const breakdownEnd = source.indexOf("{/* Reshipper */}", breakdownStart);
+const breakdownStart = source.indexOf("{/* Order breakdown */}");
+const breakdownEnd = source.indexOf("{/* End order breakdown */}", breakdownStart);
+assert.ok(breakdownStart >= 0 && breakdownEnd > breakdownStart, "order breakdown markers should exist");
 const breakdown = source.slice(breakdownStart, breakdownEnd);
 
 test("organiser order breakdown renders a positive tip before the unchanged total", () => {

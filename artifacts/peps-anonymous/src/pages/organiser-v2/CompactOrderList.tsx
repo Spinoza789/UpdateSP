@@ -5,7 +5,8 @@ import { OnwardDeliveryReadonly } from "@/components/onward-delivery/OnwardDeliv
 import { useState } from "react";
 import { ChevronRight, Copy, Edit2 } from "lucide-react";
 import type { ReactNode } from "react";
-import { fmtMoney } from "./data";
+import "@/components/organiser-orders.css";
+import { fmtOrderMoney } from "./data";
 import type { OrganiserOrder } from "./domain/order";
 import { AtlasStatusBadge } from "./AtlasUi";
 import { GbMultipleOrderBadge } from "@/components/GbMultipleOrders";
@@ -138,10 +139,17 @@ export default function CompactOrderList({
 
       {orders.map(order => {
         const isExpanded = expandedId === order.id;
+        const owes = (order.amountDue ?? 0) > 0 && !["confirmed", "waived"].includes(order.balancePaymentStatus ?? "");
+        // The API reports wallet payments as "manual"; call them what they are when a hash is recorded.
+        const methodLabel = order.paymentMethod === "Manual" && (order.paymentTxHash || order.testPaymentTxHash) ? "Crypto" : order.paymentMethod;
         return (
           <div
             className={`orders-compact-row${isMultipleGbOrder(order) ? " gb-multiple-order-row" : ""}`}
             data-order-id={order.id}
+            data-tone={order.status === "cancelled" || order.paymentStatus === "refunded" ? "closed"
+              : !["confirmed", "test_confirmed"].includes(order.paymentStatus ?? "") ? "unpaid"
+              : owes || order.paymentStatus === "test_confirmed" ? "owing"
+              : isMultipleGbOrder(order) ? "multiple" : "paid"}
             data-selected={selectedSet.has(order.id) || undefined}
             data-expanded={isExpanded || undefined}
             key={order.id}
@@ -172,7 +180,6 @@ export default function CompactOrderList({
               <span className="orders-compact-cell orders-compact-user" data-label="User name">
                 <strong>@{order.memberUsername}</strong>
                 <small><OrderReference order={order} /></small>
-                <ManagedTelegramUsername scope="organiser" id={gbId} username={order.memberUsername} />
                 <GbMultipleOrderBadge order={order} />
                 {batchLabels?.[order.id] && <small style={{ color: "var(--t-blue, #2D6BCC)" }}>{batchLabels[order.id]}</small>}
               </span>
@@ -180,10 +187,11 @@ export default function CompactOrderList({
                 <strong>{orderQuantity(order)}</strong>
               </span>
               <span className="orders-compact-cell orders-compact-total" data-label="Total">
-                <strong>{fmtMoney(order.total, "GBP")}</strong>
+                <strong>{fmtOrderMoney(order.total, order.currency)}</strong>
               </span>
               <span className="orders-compact-cell" data-label="Payment">
                 <PaymentPill status={order.paymentStatus} />
+                {owes ? <small className="orders-compact-owes">Owes {fmtOrderMoney(order.amountDue ?? 0, order.currency)}</small> : null}
               </span>
               <span className="orders-compact-cell" data-label="Order date">
                 <OrderDate value={order.createdAt} />
@@ -205,101 +213,100 @@ export default function CompactOrderList({
                     {STATUS_LABELS[order.status] ?? order.status}
                   </AtlasStatusBadge>
                   <span className="orders-compact-detail-meta">
-                    {order.paymentMethod} · {order.country}
+                    <OrderReference order={order} /> · {methodLabel} · {order.country}
                   </span>
                 </div>
 
-                <div className="orders-compact-detail-sections">
-                  {/* Items */}
-                  <section className="orders-compact-detail-section">
-                    <h4>Items</h4>
-                    <div className="orders-compact-detail-items">
-                      {order.products.map(product => (
-                        <div key={product.name} className="orders-compact-detail-item">
-                          <div>
-                            <strong>{product.name}</strong>
-                            <span>Qty {product.quantity}</span>
+                {/* Items on the left; payment (with blockchain details) and customer on the right */}
+                <div className="oo-detail orders-compact-detail-sections">
+                  <div className="oo-col">
+                    <section className="oo-section oo-section--items orders-compact-detail-section" aria-label="Items">
+                      <h3 className="oo-section-title">Items <small>{orderQuantity(order)} item{orderQuantity(order) === 1 ? "" : "s"}</small></h3>
+                      <div className="oo-lines">
+                        {order.products.map(product => (
+                          <div key={product.id ?? product.name} className={`oo-line${product.isOos ? " is-oos" : ""}`}>
+                            <span className="oo-qty">{product.quantity}×</span>
+                            <span className="oo-line-name">
+                              {product.name}
+                              {product.isOos ? <span className="oo-pill oo-pill--danger oo-pill--plain" style={{ marginLeft: 6 }}>Out of stock</span> : null}
+                            </span>
+                            <span className="oo-line-total">{fmtOrderMoney(product.price * product.quantity, order.currency)}</span>
                           </div>
-                          <strong>{fmtMoney(product.price * product.quantity, "GBP")}</strong>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-
-                  {/* Payment */}
-                  <section className="orders-compact-detail-section">
-                    <h4>Payment</h4>
-                    <dl className="orders-compact-detail-dl">
-                      <div><dt>Method</dt><dd>{order.paymentMethod}</dd></div>
-                      <div>
-                        <dt>Status</dt>
-                        <dd>{order.paymentStatus ?? STATUS_LABELS[order.status] ?? order.status}</dd>
+                        ))}
                       </div>
-                      <div>
-                        <dt>Paid</dt>
-                        <dd>{order.paidAt ? fmt(order.paidAt, true) : "Not recorded"}</dd>
+                      <div className="oo-sums">
+                        <div className="oo-sum oo-sum--total"><span>Total</span><span>{fmtOrderMoney(order.total, order.currency)}</span></div>
+                        {owes ? (
+                          <div className="oo-sum oo-sum--due"><span>Outstanding balance</span><span>{fmtOrderMoney(order.amountDue ?? 0, order.currency)}</span></div>
+                        ) : null}
                       </div>
-                      <div>
-                        <dt>Proof</dt>
-                        <dd>
-                          {order.paymentProof
-                            ? order.paymentProof.type === "txid"
-                              ? "Transaction ID"
-                              : "Screenshot"
-                            : "Not provided"}
-                        </dd>
-                      </div>
-                    </dl>
-                    {order.paymentProof ? (
-                      order.paymentProof.type === "txid" ? (
-                        <button
-                          type="button"
-                          className="atlas-drawer-inline-action"
-                          onClick={() => onCopyToClipboard?.(order.paymentProof!.value)}
-                        >
-                          <Copy aria-hidden="true" />
-                          Copy {order.paymentProof.value.slice(0, 10)}…{order.paymentProof.value.slice(-6)}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="atlas-drawer-inline-action"
-                          onClick={() => onViewProofImage?.(order.paymentProof!.value)}
-                        >
-                          View screenshot
-                        </button>
-                      )
-                    ) : null}
-                    <OrderTransactionEvidence groupBuyId={gbId} orderId={order.id} order={order} />
-                  </section>
-
-                  {/* Delivery */}
-                  <section className="orders-compact-detail-section">
-                    <h4>Delivery</h4>
-                    <dl className="orders-compact-detail-dl">
-                      <div><dt>Shipping</dt><dd>{order.shippingOption}</dd></div>
-                      <div><dt>Country</dt><dd>{order.country}</dd></div>
-                      <div><dt>Tracking</dt><dd>{order.trackingNumber ?? "Not assigned"}</dd></div>
-                      <div><dt>Created</dt><dd>{fmt(order.createdAt, true)}</dd></div>
-                    </dl>
-                  </section>
-
-                  {/* Notes */}
-                  {(order.internalNotes || order.flagged) ? (
-                    <section className="orders-compact-detail-section">
-                      <h4>Notes</h4>
-                      {order.flagged ? (
-                        <p className="orders-compact-detail-note">
-                          <strong>Flag:</strong> {order.flagged.note}
-                        </p>
-                      ) : null}
-                      {order.internalNotes ? (
-                        <p className="orders-compact-detail-note">
-                          <strong>Internal:</strong> {order.internalNotes}
-                        </p>
-                      ) : null}
                     </section>
-                  ) : null}
+
+                    <section className="oo-section oo-section--customer orders-compact-detail-section" aria-label="Customer and delivery">
+                      <h3 className="oo-section-title">Customer &amp; delivery</h3>
+                      <dl className="oo-kv">
+                        <div><dt>Account</dt><dd>@{order.memberUsername}</dd></div>
+                        <div><dt>Telegram</dt><dd><ManagedTelegramUsername scope="organiser" id={gbId} username={order.memberUsername} /></dd></div>
+                        <div><dt>Country</dt><dd>{order.country}</dd></div>
+                        <div><dt>Shipping</dt><dd>{order.shippingOption}</dd></div>
+                        <div><dt>Tracking</dt><dd>{order.trackingNumber ?? "Not assigned"}</dd></div>
+                        <div><dt>Ordered</dt><dd>{fmt(order.createdAt, true)}</dd></div>
+                      </dl>
+                    </section>
+
+                    {(order.internalNotes || order.flagged) ? (
+                      <section className="oo-section oo-section--notes orders-compact-detail-section" aria-label="Notes">
+                        <h3 className="oo-section-title">Notes</h3>
+                        {order.flagged ? <p className="oo-note"><b>Flag</b>{order.flagged.note}</p> : null}
+                        {order.internalNotes ? <p className="oo-note"><b>Internal</b>{order.internalNotes}</p> : null}
+                      </section>
+                    ) : null}
+                  </div>
+
+                  <div className="oo-col">
+                    <section className="oo-section oo-section--payment orders-compact-detail-section" aria-label="Payment">
+                      <h3 className="oo-section-title">Payment <PaymentPill status={order.paymentStatus} /></h3>
+                      <dl className="oo-kv">
+                        <div><dt>Method</dt><dd>{methodLabel}</dd></div>
+                        <div><dt>Paid</dt><dd>{order.paidAt ? fmt(order.paidAt, true) : "Not recorded"}</dd></div>
+                        <div>
+                          <dt>Proof</dt>
+                          <dd>
+                            {order.paymentProof
+                              ? order.paymentProof.type === "txid"
+                                ? "Transaction ID"
+                                : "Screenshot"
+                              : "Not provided"}
+                          </dd>
+                        </div>
+                      </dl>
+                      {owes ? (
+                        <div className="oo-callout"><span>Owes {fmtOrderMoney(order.amountDue ?? 0, order.currency)}{order.balancePaymentStatus === "pending_confirmation" ? " · payment submitted" : ""}</span></div>
+                      ) : null}
+                      {order.paymentProof ? (
+                        order.paymentProof.type === "txid" ? (
+                          <button
+                            type="button"
+                            className="atlas-drawer-inline-action"
+                            onClick={() => onCopyToClipboard?.(order.paymentProof!.value)}
+                          >
+                            <Copy aria-hidden="true" />
+                            Copy {order.paymentProof.value.slice(0, 10)}…{order.paymentProof.value.slice(-6)}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="atlas-drawer-inline-action"
+                            onClick={() => onViewProofImage?.(order.paymentProof!.value)}
+                          >
+                            View screenshot
+                          </button>
+                        )
+                      ) : null}
+                      <h4 className="oo-filter-label" style={{ margin: "4px 0 0" }}>Blockchain details</h4>
+                      <OrderTransactionEvidence groupBuyId={gbId} orderId={order.id} order={order} showEmpty />
+                    </section>
+                  </div>
                 </div>
 
                 {/* Actions */}

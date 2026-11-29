@@ -13,7 +13,7 @@ export function GbMultipleOrderBadge({ order }: { order: MultipleGbOrder }) {
 export function GbMultipleOrderNotice({ people, checked, onChange, scope = "this group buy" }: {
   people: number; checked: boolean; onChange: (value: boolean) => void; scope?: string;
 }) {
-  return <div className="gb-multiple-order-notice">
+  return <div className="gb-multiple-order-notice" data-people={people}>
     {people > 0 && <div role="status"><strong>{people} {people === 1 ? "person has" : "people have"} multiple separate orders {scope === "this group buy" ? "in" : "across"} {scope}.</strong>
       <small>Review highlighted orders before processing. Add-ons and cancelled orders are not counted; totals are unchanged.</small></div>}
     <label><input type="checkbox" checked={checked} onChange={event => onChange(event.target.checked)} /> Show multiple orders only</label>

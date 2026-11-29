@@ -24,6 +24,7 @@ import {
   labTestsTable,
   ordersTable,
   orderLineItemsTable,
+  orderNotesTable,
   gbParcelsTable,
   intlShippingRatesTable,
   testingPoolsTable,
@@ -51,6 +52,12 @@ import {
   ShippingAdjustmentError,
 } from "../lib/group-buy-shipping-adjustment";
 import { halfKitShippingSnapshots, preserveHalfKitShipping } from "../lib/half-kit-shipping";
+import { isMergedAwayOrder } from "../lib/gb-combine-orders";
+import {
+  AddedProductPaymentError, addedProductPaymentMessage, parseAddedProductPaymentRequest, planAddedProductPayment,
+  BALANCE_NOTE_PREFIX, balanceNoteBody, parseBalanceNote, type BalanceItem,
+  type AddedProductPaymentPlan, type AddedProductPaymentRequest,
+} from "../lib/added-product-payment-request";
 import { prepareTrackingWrite } from "../lib/tracking-write";
 import { getTrackingPackages } from "@workspace/shipping/tracking";
 import { formatTrackingNumbersForNotification } from "../lib/tracking-notification";
@@ -188,6 +195,10 @@ function validateShippingOptions(opts: unknown): string | null {
 }
 
 // ─── Profile Routes ─────────────────────────────────────────────────────────────
+
+class InvalidCustomItemError extends Error {
+  constructor() { super("A custom item needs a name (up to 200 characters), a price and a quantity."); }
+}
 
 // GET /api/organiser/me — profile + organiser status (no organiser role required)
 router.get("/organiser/me", requireAccount, async (req, res): Promise<void> => {
@@ -2369,6 +2380,8 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
   const username = req.organiser!.telegramUsername;
   const id = String(req.params["id"]);
   const { country, countryLegId } = req.query as { country?: string; countryLegId?: string };
+  // QR images are large; callers that truly need every one inline can opt in.
+  const includeQr = req.query["includeQr"] === "1";
 
   const [gb] = await db
     .select({ id: groupBuysTable.id, currency: groupBuysTable.currency })
@@ -2407,8 +2420,11 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
       balanceCryptoNetwork: sql<string | null>`${ordersTable.balanceCryptoQuote}->>'network'`,
       testPaymentTxHash: ordersTable.testPaymentTxHash,
       paymentTestAmount: ordersTable.paymentTestAmount,
-      paymentScreenshot: ordersTable.paymentScreenshot,
-      inpostQrCode: ordersTable.inpostQrCode,
+      // Images are megabytes of base64 per group buy. The list only needs to know
+      // whether they exist; each is fetched on demand from its own endpoint.
+      hasPaymentScreenshot: sql<boolean>`${ordersTable.paymentScreenshot} is not null`,
+      hasInpostQr: sql<boolean>`${ordersTable.inpostQrCode} is not null`,
+      ...(includeQr ? { inpostQrCode: ordersTable.inpostQrCode } : {}),
       notes: ordersTable.notes,
       testingContribution: ordersTable.testingContribution,
       adminFee: ordersTable.adminFee,
@@ -2423,9 +2439,10 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
       batchLocked: ordersTable.batchLocked,
       amountDue: ordersTable.amountDue,
       vendorShipping: ordersTable.vendorShipping,
-      balanceScreenshot: ordersTable.balanceScreenshot,
+      hasBalanceScreenshot: sql<boolean>`${ordersTable.balanceScreenshot} is not null`,
       balanceTxHash: (ordersTable as any).balanceTxHash,
       balancePaymentStatus: (ordersTable as any).balancePaymentStatus,
+      balanceConfirmedAt: ordersTable.balanceConfirmedAt,
     })
     .from(ordersTable)
     .where(and(...whereConditions as [any, any]))
@@ -2435,7 +2452,8 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
   const orderIds = orders.map(o => o.id);
   let lineItemsMap: Map<string, { id: string; productId: string; productName: string; quantity: string; unitPrice: string; lineTotal: string; isOos: boolean }[]> = new Map();
 
-  if (orderIds.length > 0) {
+  const loadLineItems = async () => {
+    if (orderIds.length === 0) return;
     const lineItems = await db
       .select({
         id: orderLineItemsTable.id,
@@ -2454,12 +2472,13 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
       if (!lineItemsMap.has(li.orderId)) lineItemsMap.set(li.orderId, []);
       lineItemsMap.get(li.orderId)!.push(li);
     }
-  }
+  };
 
   // Batch-fetch account countries as fallback when shippingCountry is null
   const orderUsernames = [...new Set(orders.map(o => o.telegramUsername).filter(Boolean))] as string[];
   const accountCountryMap = new Map<string, string>();
-  if (orderUsernames.length > 0) {
+  const loadAccountCountries = async () => {
+    if (orderUsernames.length === 0) return;
     const bothForms = [...new Set(orderUsernames.flatMap(u => [u, u.startsWith("@") ? u.slice(1) : `@${u}`]))];
     const acctRows = await db
       .select({ telegramUsername: accountsTable.telegramUsername, country: accountsTable.country })
@@ -2472,12 +2491,35 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
         accountCountryMap.set(alt, a.country);
       }
     }
-  }
+  };
 
-  const multipleCounts = await getGbOrderCounts([id]);
+  // What each outstanding balance is for: the payment-request notes written since it was last settled.
+  const balanceItemsMap = new Map<string, { requested: number; items: BalanceItem[] }>();
+  const loadBalanceItems = async () => {
+    const owing = orders.filter(o => Number((o as any).amountDue ?? 0) > 0);
+    if (owing.length === 0) return;
+    const settledAt = new Map(owing.map(o => [o.id, (o as any).balanceConfirmedAt as Date | null]));
+    const notes = await db.select({ orderId: orderNotesTable.orderId, body: orderNotesTable.body, createdAt: orderNotesTable.createdAt })
+      .from(orderNotesTable)
+      .where(and(inArray(orderNotesTable.orderId, owing.map(o => o.id)), sql`${orderNotesTable.id} LIKE ${BALANCE_NOTE_PREFIX + "%"}`))
+      .orderBy(asc(orderNotesTable.createdAt));
+    for (const note of notes) {
+      const settled = settledAt.get(note.orderId);
+      if (settled && note.createdAt <= settled) continue;
+      const parsed = parseBalanceNote(note.body);
+      if (!parsed) continue;
+      const entry = balanceItemsMap.get(note.orderId) ?? { requested: 0, items: [] };
+      entry.requested = Math.round((entry.requested + parsed.requestedAmount) * 100) / 100;
+      entry.items.push(...parsed.items);
+      balanceItemsMap.set(note.orderId, entry);
+    }
+  };
+
+  // Independent lookups: one round trip's wait instead of four.
+  const [multipleCounts] = await Promise.all([getGbOrderCounts([id]), loadLineItems(), loadAccountCountries(), loadBalanceItems()]);
   res.json(await withAdditionReferences(orders.map(o => {
     const txHash = o.paymentTxHash ?? null;
-    const { paymentScreenshot, balanceScreenshot, ...rest } = o as any;
+    const rest = o as any;
     let paymentMethod = "manual";
     if (txHash?.startsWith("anonpay:")) paymentMethod = "anonpay";
     else if (txHash === "fiat:revolut") paymentMethod = "revolut";
@@ -2502,8 +2544,12 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
       notes: o.notes ?? null,
       paymentMethod,
       accountCountry: accountCountryMap.get(o.telegramUsername) ?? null,
-      hasPaymentScreenshot: paymentScreenshot !== null && paymentScreenshot !== undefined,
-      hasBalanceScreenshot: balanceScreenshot !== null && balanceScreenshot !== undefined,
+      hasPaymentScreenshot: rest.hasPaymentScreenshot === true,
+      hasBalanceScreenshot: rest.hasBalanceScreenshot === true,
+      hasInpostQr: rest.hasInpostQr === true,
+      balanceItems: balanceItemsMap.get(o.id)?.items ?? [],
+      balanceRequested: balanceItemsMap.get(o.id)?.requested ?? 0,
+      inpostQrCode: rest.inpostQrCode ?? null,
       lineItems: (lineItemsMap.get(o.id) ?? []).map(li => ({
         id: li.id,
         productId: li.productId,
@@ -2519,6 +2565,27 @@ router.get("/organiser/group-buys/:id/orders", requireOrganiser, async (req, res
 
 // GET /api/organiser/group-buys/:gbId/orders/:orderId/screenshot — fetch single order screenshot
 // GET balance-payment screenshot uploaded by the customer
+// GET one order's delivery QR (image or PDF data URL). Kept out of the orders list for speed.
+router.get("/organiser/group-buys/:gbId/orders/:orderId/inpost-qr", requireOrganiser, async (req, res): Promise<void> => {
+  const gbId = String(req.params["gbId"]);
+  const orderId = String(req.params["orderId"]);
+
+  const [gb] = await db
+    .select({ id: groupBuysTable.id })
+    .from(groupBuysTable)
+    .where(gbOwner(req, gbId));
+
+  if (!gb) { res.status(404).json({ error: "Group buy not found" }); return; }
+
+  const [order] = await db
+    .select({ inpostQrCode: ordersTable.inpostQrCode })
+    .from(ordersTable)
+    .where(and(eq(ordersTable.id, orderId), eq(ordersTable.groupBuyId, gbId)));
+
+  if (!order) { res.status(404).json({ error: "Order not found" }); return; }
+  res.json({ inpostQrCode: order.inpostQrCode ?? null });
+});
+
 router.get("/organiser/group-buys/:gbId/orders/:orderId/balance-screenshot", requireOrganiser, async (req, res): Promise<void> => {
   const gbId = String(req.params["gbId"]);
   const orderId = String(req.params["orderId"]);
@@ -2820,8 +2887,20 @@ router.patch("/organiser/group-buys/:gbId/orders/:orderId", requireOrganiser, as
     expectedTrackingSnapshot?: string;
     paymentTxHash?: string | null;
     paymentTxHashes?: string[];
-    lineItems?: { id?: string; productId?: string; quantity: number }[];
+    // New rows are either a group-buy product (productId) or a custom item typed by the organiser.
+    lineItems?: { id?: string; productId?: string; quantity: number; custom?: boolean; productName?: string; unitPrice?: number }[];
   };
+
+  // Optional: ask the customer to pay for products added in this edit.
+  let paymentRequest: AddedProductPaymentRequest | null;
+  try {
+    paymentRequest = parseAddedProductPaymentRequest((req.body as { requestPayment?: unknown }).requestPayment);
+  } catch (error) {
+    if (error instanceof AddedProductPaymentError) { res.status(400).json({ error: error.message, code: error.code }); return; }
+    throw error;
+  }
+  let paymentRequestPlan: AddedProductPaymentPlan = { requested: false, reason: "no_request" };
+  const addedProducts: { productName: string; quantity: number; lineTotal: number }[] = [];
 
   // Allow payment-status-only changes even when full order editing is disabled,
   // as long as the organiser has payment-status edit permission.
@@ -2902,6 +2981,10 @@ router.patch("/organiser/group-buys/:gbId/orders/:orderId", requireOrganiser, as
     ? await db.select({ id: gbHalfKitClaimsTable.id }).from(gbHalfKitClaimsTable).where(and(
       eq(gbHalfKitClaimsTable.orderId, orderId), eq(gbHalfKitClaimsTable.state, "active"),
     )).limit(1) : [];
+  if (activeHalfClaim && paymentRequest) {
+    res.status(409).json({ error: "Payment requests are not available for an order with an active half-kit claim. Save the products first, then set the balance separately." });
+    return;
+  }
   const updated = await db.transaction(async tx => {
     if (activeHalfClaim) {
       const [currentOrder] = await tx.select().from(ordersTable).where(and(
@@ -2927,7 +3010,12 @@ router.patch("/organiser/group-buys/:gbId/orders/:orderId", requireOrganiser, as
     // Lock and check the authorized order before any line-item or parent
     // write. This is deliberately one transaction so a raced refund rolls
     // back every item change and the final order update.
-    const [lockedOrder] = await tx.select({ id: ordersTable.id })
+    const [lockedOrder] = await tx.select({
+      id: ordersTable.id,
+      paymentStatus: ordersTable.paymentStatus,
+      balancePaymentStatus: ordersTable.balancePaymentStatus,
+      amountDue: ordersTable.amountDue,
+    })
       .from(ordersTable)
       .where(and(eq(ordersTable.id, orderId), eq(ordersTable.groupBuyId, gbId)))
       .for("update");
@@ -2938,6 +3026,16 @@ router.patch("/organiser/group-buys/:gbId/orders/:orderId", requireOrganiser, as
   if (gb.organiserCanEditQuantities && Array.isArray(lineItemUpdates) && lineItemUpdates.length > 0) {
     const existingUpdates = lineItemUpdates.filter(u => u.id);
     const newItemRequests = lineItemUpdates.filter(u => !u.id && u.productId);
+    // Custom items: not in this group buy's catalogue, so the organiser supplies the name and price.
+    const customItemRequests = lineItemUpdates.filter(u => !u.id && !u.productId && u.custom === true).slice(0, 20);
+    for (const item of customItemRequests) {
+      const name = typeof item.productName === "string" ? item.productName.trim() : "";
+      const price = Number(item.unitPrice), quantity = Number(item.quantity);
+      if (!name || name.length > 200 || !Number.isFinite(price) || price < 0 || price > 100000
+        || !Number.isFinite(quantity) || quantity <= 0 || quantity > 10000) {
+        throw new InvalidCustomItemError();
+      }
+    }
 
     // Fetch current line items to get unitPrice
     const currentItems = await tx
@@ -3014,7 +3112,46 @@ router.patch("/organiser/group-buys/:gbId/orders/:orderId", requireOrganiser, as
           isOos: false,
         });
         updatedLineItems.push({ id: newId, productName: product.productName, quantity: newQty, unitPrice, lineTotal: newLineTotal, isOos: false });
+        addedProducts.push({ productName: product.productName, quantity: newQty, lineTotal: newLineTotal });
       }
+    }
+
+    for (const item of customItemRequests) {
+      const quantity = Math.round(Number(item.quantity) * 100) / 100;
+      const unitPrice = Math.round(Number(item.unitPrice) * 100) / 100;
+      const lineTotal = parseFloat((quantity * unitPrice).toFixed(2));
+      const productName = String(item.productName).trim();
+      const newId = randomUUID();
+      await tx.insert(orderLineItemsTable).values({
+        id: newId, orderId, productId: "", productName,
+        quantity: String(quantity) as any, unitPrice: unitPrice.toFixed(2) as any, lineTotal: lineTotal.toFixed(2) as any, isOos: false,
+      });
+      updatedLineItems.push({ id: newId, productName, quantity, unitPrice, lineTotal, isOos: false });
+      addedProducts.push({ productName, quantity, lineTotal });
+    }
+
+    // Payment request for the products added above. Judged against the locked
+    // row (plus any payment-status change in this same save) so a concurrent
+    // balance payment cannot be overwritten.
+    paymentRequestPlan = planAddedProductPayment({
+      request: paymentRequest,
+      paymentStatus: (updates.paymentStatus as string | undefined) ?? lockedOrder.paymentStatus,
+      balancePaymentStatus: lockedOrder.balancePaymentStatus,
+      currentAmountDue: updates.amountDue !== undefined ? Number(updates.amountDue) : Number(lockedOrder.amountDue ?? 0),
+      addedProductsTotal: addedProducts.reduce((sum, item) => sum + item.lineTotal, 0),
+    });
+    if (paymentRequestPlan.requested) {
+      updates.amountDue = paymentRequestPlan.amountDue.toFixed(2);
+      updates.balancePaymentStatus = paymentRequestPlan.balancePaymentStatus;
+      updates.balanceCryptoQuote = null;
+      // Remember what this balance is for, so the organiser can see it next to the amount owed.
+      await tx.insert(orderNotesTable).values({
+        id: `${BALANCE_NOTE_PREFIX}${randomUUID()}`, orderId, author: username,
+        body: balanceNoteBody({
+          currency: gb.currency, requestedAmount: paymentRequestPlan.requestedAmount, actor: username,
+          items: addedProducts.map(item => ({ name: item.productName, quantity: item.quantity, amount: item.lineTotal })),
+        }),
+      });
     }
 
     // Recalculate order totals
@@ -3061,10 +3198,37 @@ router.patch("/organiser/group-buys/:gbId/orders/:orderId", requireOrganiser, as
       paymentTxHash: ordersTable.paymentTxHash,
       grandTotal: ordersTable.grandTotal,
       productSubtotal: ordersTable.productSubtotal,
+      amountDue: ordersTable.amountDue,
+      balancePaymentStatus: ordersTable.balancePaymentStatus,
     });
   if (!updatedRow) throw new RefundMutationBlockedError(orderId);
   return updatedRow;
+  }).catch(error => {
+    if (error instanceof AddedProductPaymentError) {
+      res.status(409).json({ error: error.message, code: error.code });
+      return null;
+    }
+    if (error instanceof InvalidCustomItemError) {
+      res.status(400).json({ error: error.message });
+      return null;
+    }
+    throw error;
   });
+  if (!updated) return;
+
+  // Tell the customer about a newly requested payment (only after commit).
+  const committedRequest = paymentRequestPlan as AddedProductPaymentPlan;
+  if (committedRequest.requested) {
+    notifyUser(order.telegramUsername, "payment", addedProductPaymentMessage({
+      groupBuyName: gb.name, orderCode: order.code, currency: gb.currency, products: addedProducts,
+      requestedAmount: committedRequest.requestedAmount, amountDue: committedRequest.amountDue,
+    })).catch(() => {});
+    writeLog("payment", "info", "organiser_requested_added_product_payment",
+      `Organiser @${username} requested ${committedRequest.requestedAmount.toFixed(2)} for products added to order ${order.code ?? orderId}`,
+      { gbId, orderId, requestedAmount: committedRequest.requestedAmount, amountDue: committedRequest.amountDue, mode: paymentRequest?.mode, products: addedProducts },
+      (req.ip ?? "unknown") as string,
+    ).catch(() => {});
+  }
 
   // Notify customer if tracking number was newly set
   const newTracking = trackingWrite?.updates.trackingNumber as string | null | undefined;
@@ -3106,8 +3270,15 @@ router.patch("/organiser/group-buys/:gbId/orders/:orderId", requireOrganiser, as
       ...updated,
       grandTotal: parseFloat(String(updated.grandTotal)),
       productSubtotal: parseFloat(String(updated.productSubtotal)),
+      ...("amountDue" in updated ? {
+        amountDue: parseFloat(String(updated.amountDue ?? "0")),
+        balancePaymentStatus: updated.balancePaymentStatus ?? null,
+      } : {}),
       lineItems: updatedLineItems,
     },
+    paymentRequest: committedRequest.requested
+      ? { requested: true, amount: committedRequest.requestedAmount, amountDue: committedRequest.amountDue }
+      : { requested: false, reason: committedRequest.reason },
   });
 });
 
@@ -4630,6 +4801,8 @@ router.post("/organiser/group-buys/:gbId/orders/bulk-add-product", requireOrgani
   const [gb] = await db
     .select({
       id: groupBuysTable.id,
+      name: groupBuysTable.name,
+      currency: groupBuysTable.currency,
       organiserOrderEditEnabled: groupBuysTable.organiserOrderEditEnabled,
       organiserCanEditQuantities: groupBuysTable.organiserCanEditQuantities,
       adminFeeEnabled: groupBuysTable.adminFeeEnabled,
@@ -4650,6 +4823,15 @@ router.post("/organiser/group-buys/:gbId/orders/bulk-add-product", requireOrgani
   const qty = parseFloat(String(quantity ?? 1));
   if (isNaN(qty) || qty <= 0) { res.status(400).json({ error: "quantity must be a positive number" }); return; }
 
+  // Optional: ask each paid customer to pay for the added product (per order).
+  let paymentRequest: AddedProductPaymentRequest | null;
+  try {
+    paymentRequest = parseAddedProductPaymentRequest((req.body as { requestPayment?: unknown }).requestPayment);
+  } catch (error) {
+    if (error instanceof AddedProductPaymentError) { res.status(400).json({ error: error.message, code: error.code }); return; }
+    throw error;
+  }
+
   // Verify product belongs to this GB
   const [gbProduct] = await db
     .select({ productId: groupBuyProductsTable.productId, priceOverride: groupBuyProductsTable.priceOverride, productName: productsTable.name, basePrice: productsTable.price })
@@ -4664,11 +4846,13 @@ router.post("/organiser/group-buys/:gbId/orders/bulk-add-product", requireOrgani
 
   let added = 0;
   let skipped = 0;
+  const paymentRequests: { orderId: string; code: string | null; telegramUsername: string; requestedAmount: number; amountDue: number }[] = [];
 
+  try {
   await withRefundMutationGuard(db, orderIds, async tx => {
     for (const orderId of orderIds) {
     const [order] = await tx
-      .select({ id: ordersTable.id, deliveryPrice: ordersTable.deliveryPrice, vendorShipping: ordersTable.vendorShipping, tip: ordersTable.tip, testingContribution: ordersTable.testingContribution, adminFee: ordersTable.adminFee, adminFeeLabel: ordersTable.adminFeeLabel })
+      .select({ id: ordersTable.id, code: ordersTable.code, telegramUsername: ordersTable.telegramUsername, paymentStatus: ordersTable.paymentStatus, balancePaymentStatus: ordersTable.balancePaymentStatus, amountDue: ordersTable.amountDue, deliveryPrice: ordersTable.deliveryPrice, vendorShipping: ordersTable.vendorShipping, tip: ordersTable.tip, testingContribution: ordersTable.testingContribution, adminFee: ordersTable.adminFee, adminFeeLabel: ordersTable.adminFeeLabel })
       .from(ordersTable)
       .where(and(eq(ordersTable.id, orderId), eq(ordersTable.groupBuyId, gbId)));
     if (!order) { skipped++; continue; }
@@ -4695,13 +4879,62 @@ router.post("/organiser/group-buys/:gbId/orders/bulk-add-product", requireOrgani
     const extras = parseFloat(String(order.deliveryPrice ?? 0)) + parseFloat(String(order.vendorShipping ?? 0)) + parseFloat(String(order.tip ?? 0)) + parseFloat(String(order.testingContribution ?? 0));
     const { resolvedAdminFee, resolvedAdminFeeLabel } = resolveAdminFeeOnRecompute(order.adminFee, order.adminFeeLabel, gb, newSubtotal);
     const newGrandTotal = parseFloat((newSubtotal + extras + resolvedAdminFee).toFixed(2));
-    await tx.update(ordersTable).set({ productSubtotal: String(newSubtotal) as any, grandTotal: String(newGrandTotal) as any, adminFee: resolvedAdminFee.toFixed(2) as any, adminFeeLabel: resolvedAdminFeeLabel as any }).where(refundMutableOrderWhere(eq(ordersTable.id, orderId)));
+    let plan: AddedProductPaymentPlan;
+    try {
+      plan = planAddedProductPayment({
+        request: paymentRequest, paymentStatus: order.paymentStatus, balancePaymentStatus: order.balancePaymentStatus,
+        currentAmountDue: Number(order.amountDue ?? 0), addedProductsTotal: lineTotal,
+      });
+    } catch (error) {
+      // Abort the whole batch (rolled back) and name the order to resolve.
+      if (error instanceof AddedProductPaymentError) {
+        throw new AddedProductPaymentError(error.code, `Order ${order.code ?? orderId}: ${error.message} Nothing was added.`);
+      }
+      throw error;
+    }
+    await tx.update(ordersTable).set({
+      productSubtotal: String(newSubtotal) as any, grandTotal: String(newGrandTotal) as any, adminFee: resolvedAdminFee.toFixed(2) as any, adminFeeLabel: resolvedAdminFeeLabel as any,
+      ...(plan.requested ? { amountDue: plan.amountDue.toFixed(2), balancePaymentStatus: plan.balancePaymentStatus, balanceCryptoQuote: null } : {}),
+    }).where(refundMutableOrderWhere(eq(ordersTable.id, orderId)));
+    if (plan.requested) {
+      paymentRequests.push({ orderId, code: order.code, telegramUsername: order.telegramUsername, requestedAmount: plan.requestedAmount, amountDue: plan.amountDue });
+      await tx.insert(orderNotesTable).values({
+        id: `${BALANCE_NOTE_PREFIX}${randomUUID()}`, orderId, author: req.organiser!.telegramUsername,
+        body: balanceNoteBody({
+          currency: gb.currency, requestedAmount: plan.requestedAmount, actor: req.organiser!.telegramUsername,
+          items: [{ name: gbProduct.productName, quantity: qty, amount: lineTotal }],
+        }),
+      });
+    }
 
     added++;
     }
   });
+  } catch (error) {
+    if (error instanceof AddedProductPaymentError) { res.status(409).json({ error: error.message, code: error.code }); return; }
+    throw error;
+  }
 
-  res.json({ added, skipped, productName: gbProduct.productName, unitPrice, quantity: qty });
+  for (const request of paymentRequests) {
+    notifyUser(request.telegramUsername, "payment", addedProductPaymentMessage({
+      groupBuyName: gb.name, orderCode: request.code, currency: gb.currency,
+      products: [{ productName: gbProduct.productName, quantity: qty }],
+      requestedAmount: request.requestedAmount, amountDue: request.amountDue,
+    })).catch(() => {});
+  }
+  if (paymentRequests.length > 0) {
+    writeLog("payment", "info", "organiser_requested_added_product_payment",
+      `Organiser @${req.organiser!.telegramUsername} requested payment for ${gbProduct.productName} added to ${paymentRequests.length} order(s)`,
+      { gbId, productId, quantity: qty, mode: paymentRequest?.mode, requests: paymentRequests.map(r => ({ orderId: r.orderId, requestedAmount: r.requestedAmount, amountDue: r.amountDue })) },
+      (req.ip ?? "unknown") as string,
+    ).catch(() => {});
+  }
+
+  res.json({
+    added, skipped, productName: gbProduct.productName, unitPrice, quantity: qty,
+    paymentRequested: paymentRequests.length,
+    paymentRequestedTotal: Number(paymentRequests.reduce((sum, r) => sum + r.requestedAmount, 0).toFixed(2)),
+  });
 });
 
 // ─── POST /api/organiser/group-buys/:gbId/orders/apply-intl-shipping ──────────
@@ -4857,6 +5090,8 @@ router.get("/organiser/group-buys/:gbId/orders/trash", requireOrganiser, async (
       eq(ordersTable.groupBuyId, gbId),
       isNotNull(ordersTable.deletedAt),
       gt(ordersTable.deletedAt, cutoff),
+      // Orders retired by a merge are not restorable: their items and payments already moved.
+      sql`COALESCE(${ordersTable.deletedBy}, '') NOT LIKE 'merged%'`,
     ))
     .orderBy(desc(ordersTable.deletedAt));
 
@@ -4907,6 +5142,10 @@ router.post("/organiser/group-buys/:gbId/orders/:orderId/restore", requireOrgani
     .limit(1);
 
   if (!order) { res.status(404).json({ error: "Deleted order not found" }); return; }
+  if (isMergedAwayOrder(order.deletedBy)) {
+    res.status(409).json({ error: "This order was merged into another order and cannot be restored: its items and payments already moved." });
+    return;
+  }
 
   const cutoff = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
   if (order.deletedAt! < cutoff) {

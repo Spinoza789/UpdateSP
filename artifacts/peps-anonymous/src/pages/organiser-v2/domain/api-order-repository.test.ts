@@ -102,8 +102,33 @@ test("toApiOrderPatch maps editable products using server line-item identifiers"
 
   assert.deepEqual(toApiOrderPatch(pendingOrder, next), {
     paymentTxHash: "0xabc",
-    lineItemUpdates: [{ id: "line-1", productId: "product-1", quantity: 2 }],
+    lineItems: [{ id: "line-1", productId: "product-1", quantity: 2 }],
   });
+});
+
+test("toApiOrderPatch sends an added product with its payment request", () => {
+  const next: OrganiserOrder = {
+    ...pendingOrder,
+    products: [
+      ...pendingOrder.products,
+      { productId: "product-2", name: "Added", quantity: 1, price: 20 },
+      { name: "Unsaveable custom row", quantity: 1, price: 5 },
+    ],
+    requestPayment: { mode: "custom", amount: 15 },
+  };
+
+  assert.deepEqual(toApiOrderPatch(pendingOrder, next), {
+    lineItems: [
+      { id: "line-1", productId: "product-1", quantity: pendingOrder.products[0].quantity },
+      { id: undefined, productId: "product-2", quantity: 1 },
+    ],
+    requestPayment: { mode: "custom", amount: 15 },
+  });
+});
+
+test("toApiOrderPatch never sends a payment request without a product change", () => {
+  const next: OrganiserOrder = { ...pendingOrder, requestPayment: { mode: "products" } };
+  assert.deepEqual(toApiOrderPatch(pendingOrder, next), {});
 });
 
 test("failed loads expose an error without replacing the previous snapshot", async () => {

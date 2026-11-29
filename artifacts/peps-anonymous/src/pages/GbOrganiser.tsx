@@ -4,6 +4,8 @@ import { GroupBuyProductLabReports } from "@/components/GroupBuyProductLabReport
 import { ParcelDestinationField, ParcelDestinationSummary } from "@/components/ParcelDestinationField";
 import { BankTransferSettings } from "@/components/BankTransferSettings";
 import { MarkOrdersPaid } from "@/components/MarkOrdersPaid";
+import { AddedProductPaymentRequest } from "@/components/AddedProductPaymentRequest";
+import { NO_PAYMENT_REQUEST, isPaidLike, paymentRequestBody, paymentRequestError, type PaymentRequestDraft } from "@/lib/added-product-payment-request";
 import { OrderAdditionalPayment } from "@/components/OrderAdditionalPayment";
 import { parseBankTransfer, type BankTransfer } from "@workspace/api-zod/bank-transfer";
 import { ReshipperFulfilmentDownload } from "@/components/ReshipperFulfilmentDownload";
@@ -36,6 +38,7 @@ import {
   Sparkles, LayoutDashboard, Info, Download, ClipboardList, QrCode,
   MessageSquare, Search, UserCheck, Save, Copy, Settings, Shield, Calculator,
   ArrowUp, ArrowDown, Eye, EyeOff, TestTube, List, Columns3, GripVertical,
+  SlidersHorizontal,
 } from "lucide-react";
 import ShippingSplitTab from "./ShippingSplitTab";
 import { CoaRequests } from "@/components/admin/CoaRequests";
@@ -72,6 +75,10 @@ import { SupplierBatchFulfilment } from "@/components/supplier-batches/SupplierB
 import { selectSupplierOrderBatch } from "@/components/supplier-batches/OrderBatchFilter";
 import { useOrderBatches, OrderBatchFilter, OrderBatchBadge, OrderDispatchFilter, matchesOrderDispatchStatus, visibleOrderSelection, type DispatchStatusFilter } from "@/components/supplier-batches/OrderBatchFilter";
 import { OrderTransactionEvidence } from "@/components/OrderTransactionEvidence";
+import "@/components/organiser-orders.css";
+import { DateRangeField, dateRangeSummary } from "@/components/DateRangeField";
+import { OrderProductPicker } from "@/components/OrderProductPicker";
+import { orderTransactionReferences, transactionExplorer } from "@/lib/order-transaction-evidence";
 import { ManagedTelegramUsername } from "@/components/ManagedTelegramUsername";
 import { canonicalReshipperUsername, filterAssignedFulfilmentOrders } from "@/lib/reshipper-fulfilment";
 import { PAYMENT_EXPORT_HEADERS, paymentExportCells } from "@/lib/organiser-export-payments";
@@ -231,6 +238,10 @@ interface OrgOrder {
   paymentTestAmount: number | null;
   hasPaymentScreenshot?: boolean;
   inpostQrCode: string | null;
+  /** The list omits QR images for speed; this says one exists and can be fetched. */
+  hasInpostQr?: boolean;
+  /** The added products behind the outstanding balance, when the organiser requested payment for them. */
+  balanceItems?: Array<{ name: string; quantity: number; amount: number }>;
   royalMailQrCode?: string | null;
   trackingNumbers?: string[] | null;
   paymentTxHashes?: string[] | null;
@@ -6788,7 +6799,10 @@ interface OrderEdit {
   trackingNumbers: string[];
   paymentTxHash: string;
   paymentTxHashes: string[];
-  lineItems: { id?: string; productId?: string; quantity: number }[];
+  // New rows: a group-buy product (productId) or a custom item typed by the organiser (customKey + name + price).
+  lineItems: { id?: string; productId?: string; quantity: number; custom?: boolean; customKey?: string; productName?: string; unitPrice?: number }[];
+  /** Ask the customer to pay for products added in this edit (paid orders only). */
+  requestPayment?: PaymentRequestDraft;
 }
 
 interface PendingPayment {
@@ -7628,9 +7642,75 @@ function FulfilmentTab({ gb }: { gb: OrganiserGB }) {
   );
 }
 
+const PAYMENT_METHOD_FILTERS = [
+  { id: "all", label: "All methods" }, { id: "revolut", label: "Revolut" }, { id: "paypal", label: "PayPal" },
+  { id: "bank_transfer", label: "Bank transfer" }, { id: "anonpay", label: "AnonPay" }, { id: "manual", label: "Crypto" },
+] as const;
+
+/** Prefix for amounts in a group buy's own currency: a symbol where one exists, otherwise the code (e.g. "USDT "). */
+function currencyPrefix(currency: string | null | undefined): string {
+  const code = (currency || "GBP").toUpperCase();
+  return code === "GBP" ? "£" : code === "USD" ? "$" : code === "EUR" ? "€" : `${code} `;
+}
+
 function OrdersTab({ gb }: { gb: OrganiserGB }) {
   const supplierBatches = useOrderBatches("organiser", gb.id);
   const [dispatchFilter, setDispatchFilter] = useState<DispatchStatusFilter>("all");
+  // Orders are listed as compact rows; these are the ones opened to show detail.
+  const [openOrders, setOpenOrders] = useState<Set<string>>(new Set());
+  const toggleOrderOpen = (orderId: string) => setOpenOrders(prev => {
+    const next = new Set(prev);
+    if (next.has(orderId)) next.delete(orderId); else next.add(orderId);
+    return next;
+  });
+  // Combining two of one customer's orders: preview first (nothing written), then confirm.
+  type CombinePlanView = { mode: "merge" | "link"; reasons: string[]; kept: { code: string; total: number }; other: { code: string; total: number } };
+  const [combine, setCombine] = useState<{ keptId: string; otherId: string; loading: boolean; plan?: CombinePlanView; error?: string; acknowledged?: boolean } | null>(null);
+  const combineRequest = async (keptId: string, otherId: string, body: Record<string, unknown>) => {
+    const res = await fetch(`/api/organiser/group-buys/${gb.id}/orders/${keptId}/combine`, {
+      method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ otherOrderId: otherId, ...body }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "These orders cannot be combined.");
+    return data;
+  };
+  const previewCombine = async (keptId: string, otherId: string) => {
+    setCombine({ keptId, otherId, loading: true });
+    try {
+      const plan = await combineRequest(keptId, otherId, { confirm: false });
+      setCombine({ keptId, otherId, loading: false, plan });
+    } catch (error) {
+      setCombine({ keptId, otherId, loading: false, error: error instanceof Error ? error.message : "These orders cannot be combined." });
+    }
+  };
+  const confirmCombine = async () => {
+    if (!combine?.plan || combine.loading || combine.acknowledged !== true) return;
+    const { keptId, otherId, plan } = combine;
+    setCombine({ ...combine, loading: true, error: undefined });
+    try {
+      await combineRequest(keptId, otherId, { confirm: true, expectedMode: plan.mode });
+      setCombine(null);
+      setSelectedOrderIds(new Set());
+      await loadOrders();
+    } catch (error) {
+      setCombine({ keptId, otherId, loading: false, plan, error: error instanceof Error ? error.message : "The orders could not be combined." });
+    }
+  };
+
+  // The order list leaves QR images out, so fetch an order's QR the first time it is shown.
+  const requestedQrs = useRef(new Set<string>());
+  const loadOrderQr = (order: { id: string; hasInpostQr?: boolean; inpostQrCode: string | null }) => {
+    if (!order.hasInpostQr || order.inpostQrCode || requestedQrs.current.has(order.id)) return;
+    requestedQrs.current.add(order.id);
+    fetch(`/api/organiser/group-buys/${gb.id}/orders/${order.id}/inpost-qr`, { credentials: "include" })
+      .then(r => r.ok ? r.json() : Promise.reject(new Error("QR unavailable")))
+      .then((d: { inpostQrCode?: string | null }) => {
+        if (d.inpostQrCode) setOrders(prev => prev.map(o => o.id === order.id ? { ...o, inpostQrCode: d.inpostQrCode! } : o));
+      })
+      .catch(() => { requestedQrs.current.delete(order.id); });
+  };
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [orders, setOrders] = useState<OrgOrder[]>([]);
   const [multipleOnly, setMultipleOnly] = useState(false);
   const reviewOrders = useMemo(() => annotateCompleteGbOrderCounts(orders), [orders]);
@@ -7658,6 +7738,13 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
   const [payDateTo, setPayDateTo] = useState("");
   const [sortBy, setSortBy] = useState<"order_desc" | "order_asc" | "pay_desc" | "pay_asc" | "amount_asc" | "amount_desc">("order_desc");
   const [page, setPage] = useState(1);
+  // Fetch delivery QRs only for orders the organiser has opened or is editing.
+  useEffect(() => {
+    for (const order of orders) {
+      if (openOrders.has(order.id) || editOpen.has(order.id)) loadOrderQr(order);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orders, openOrders, editOpen]);
   const [showOosPanel, setShowOosPanel] = useState(false);
   const [msgTexts, setMsgTexts] = useState<Record<string, string>>({});
   const [msgSending, setMsgSending] = useState<Record<string, boolean>>({});
@@ -7744,13 +7831,22 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
   const [bulkAddProductId, setBulkAddProductId] = useState("");
   const [bulkAddQty, setBulkAddQty] = useState("1");
   const [bulkAddSubmitting, setBulkAddSubmitting] = useState(false);
-  const [bulkAddResult, setBulkAddResult] = useState<{ added: number; skipped: number; productName: string } | null>(null);
+  const [bulkAddResult, setBulkAddResult] = useState<{ added: number; skipped: number; productName: string; paymentRequested?: number } | null>(null);
   const [bulkAddError, setBulkAddError] = useState("");
+  const [bulkAddPayment, setBulkAddPayment] = useState<PaymentRequestDraft>(NO_PAYMENT_REQUEST);
+  // A function, not a value: gbProducts is declared further down this component.
+  const bulkAddProductsTotal = () => {
+    const product = gbProducts.find(p => p.id === bulkAddProductId);
+    const qty = parseFloat(bulkAddQty);
+    return product && qty > 0 ? Math.round(Number(product.price) * qty * 100) / 100 : 0;
+  };
 
   const handleBulkAddProduct = async () => {
     if (!bulkAddProductId || selectedOrderIds.size === 0) return;
     const qty = parseFloat(bulkAddQty);
     if (isNaN(qty) || qty <= 0) { setBulkAddError("Enter a valid quantity"); return; }
+    const paymentError = paymentRequestError(bulkAddPayment, bulkAddProductsTotal());
+    if (paymentError) { setBulkAddError(paymentError); return; }
     setBulkAddSubmitting(true);
     setBulkAddError("");
     setBulkAddResult(null);
@@ -7758,11 +7854,12 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
       const res = await fetch(`/api/organiser/group-buys/${gb.id}/orders/bulk-add-product`, {
         method: "POST", credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orderIds: [...selectedOrderIds], productId: bulkAddProductId, quantity: qty }),
+        body: JSON.stringify({ orderIds: [...selectedOrderIds], productId: bulkAddProductId, quantity: qty, requestPayment: paymentRequestBody(bulkAddPayment) }),
       });
       const data = await res.json();
       if (!res.ok) { setBulkAddError(data.error ?? "Failed"); return; }
-      setBulkAddResult({ added: data.added, skipped: data.skipped, productName: data.productName });
+      setBulkAddResult({ added: data.added, skipped: data.skipped, productName: data.productName, paymentRequested: data.paymentRequested ?? 0 });
+      setBulkAddPayment(NO_PAYMENT_REQUEST);
       // Refresh orders to reflect updated totals and line items
       const ordRes = await fetch(`/api/organiser/group-buys/${gb.id}/orders`, { credentials: "include" });
       if (ordRes.ok) setOrders(await ordRes.json());
@@ -7771,7 +7868,6 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
   };
 
   // Product picker for adding to existing orders
-  const [addProductPicker, setAddProductPicker] = useState<Record<string, string>>({});
 
   // Reshipper reassignment
   const [gbReshippers, setGbReshippers] = useState<{ reshipperUsername: string }[]>([]);
@@ -8085,7 +8181,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     setEdits(prev => {
       const cur = prev[orderId];
       if (!cur) return prev;
-      return { ...prev, [orderId]: { ...cur, lineItems: cur.lineItems.map(li => (li.id === key || li.productId === key) ? { ...li, quantity: qty } : li) } };
+      return { ...prev, [orderId]: { ...cur, lineItems: cur.lineItems.map(li => (li.id === key || (li.productId && li.productId === key) || li.customKey === key) ? { ...li, quantity: qty } : li) } };
     });
   };
 
@@ -8102,7 +8198,17 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     setEdits(prev => {
       const cur = prev[orderId];
       if (!cur) return prev;
-      return { ...prev, [orderId]: { ...cur, lineItems: cur.lineItems.filter(li => li.productId !== productId) } };
+      return { ...prev, [orderId]: { ...cur, lineItems: cur.lineItems.filter(li => li.id || (li.productId !== productId && li.customKey !== productId)) } };
+    });
+  };
+
+  // A custom item: not one of this group buy's products, so the organiser types its name and price.
+  const addCustomLineItem = (orderId: string, item: { name: string; unitPrice: number }) => {
+    setEdits(prev => {
+      const cur = prev[orderId];
+      if (!cur) return prev;
+      const customKey = `custom-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      return { ...prev, [orderId]: { ...cur, lineItems: [...cur.lineItems, { custom: true, customKey, productName: item.name, unitPrice: item.unitPrice, quantity: 1 }] } };
     });
   };
 
@@ -8216,9 +8322,20 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     setBulkDeleting(false);
   };
 
+  // Line total of the products the organiser is adding in an order edit.
+  const addedProductsTotal = (edit: OrderEdit) => Math.round(edit.lineItems
+    .filter(li => !li.id && (li.productId || li.customKey))
+    .reduce((sum, li) => sum + Number(li.customKey ? li.unitPrice ?? 0 : gbProducts.find(p => p.id === li.productId)?.price ?? 0) * Number(li.quantity), 0) * 100) / 100;
+
   const saveEdit = async (o: OrgOrder) => {
     const edit = edits[o.id];
     if (!edit) return;
+    // A payment request only applies to products added to an already-paid order.
+    const requestsPayment = gb.organiserCanEditQuantities
+      && edit.lineItems.some(li => !li.id && (li.productId || li.customKey))
+      && isPaidLike(gb.organiserCanEditPaymentStatus ? edit.paymentStatus : o.paymentStatus);
+    const paymentError = requestsPayment ? paymentRequestError(edit.requestPayment, addedProductsTotal(edit)) : null;
+    if (paymentError) { setSaveErr(prev => ({ ...prev, [o.id]: paymentError })); return; }
     setSaving(prev => ({ ...prev, [o.id]: true }));
     setSaveErr(prev => ({ ...prev, [o.id]: "" }));
     try {
@@ -8237,6 +8354,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
           trackingNumbers: edit.trackingNumbers.filter(Boolean),
           paymentTxHashes: edit.paymentTxHashes.filter(Boolean),
           lineItems: gb.organiserCanEditQuantities && quantitiesChanged ? edit.lineItems : undefined,
+          requestPayment: requestsPayment ? paymentRequestBody(edit.requestPayment) : undefined,
         }),
       });
       const data = await res.json();
@@ -8252,6 +8370,8 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
         paymentTxHashes: data.order.paymentTxHashes ?? null,
         grandTotal: data.order.grandTotal ?? ord.grandTotal,
         productSubtotal: data.order.productSubtotal ?? ord.productSubtotal,
+        amountDue: data.order.amountDue ?? ord.amountDue,
+        balancePaymentStatus: data.order.balancePaymentStatus !== undefined ? data.order.balancePaymentStatus : ord.balancePaymentStatus,
         lineItems: data.order.lineItems?.length ? data.order.lineItems : ord.lineItems,
       } : ord));
       setSaveOk(prev => ({ ...prev, [o.id]: true }));
@@ -8297,6 +8417,15 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     : filter === "test-payments" ? reviewOrders.filter(matchesTestPayment)
     : filter === "cancelled_refunded" ? reviewOrders.filter(matchesCancelledOrRefunded)
     : reviewOrders.filter(o => o.status.toLowerCase() === filter);
+
+  // How many orders each status tab holds (same rules as the filter above).
+  const statusTabCount = (id: string) => id === "all" ? reviewOrders.length
+    : id === "paid" ? reviewOrders.filter(o => o.paymentStatus === "confirmed" || o.paymentStatus === "test_confirmed").length
+    : id === "unpaid" ? reviewOrders.filter(o => o.paymentStatus === "unpaid").length
+    : id === "pending_confirmation" ? reviewOrders.filter(o => o.paymentStatus === "pending_confirmation").length
+    : id === "test-payments" ? reviewOrders.filter(matchesTestPayment).length
+    : id === "cancelled_refunded" ? reviewOrders.filter(matchesCancelledOrRefunded).length
+    : reviewOrders.filter(o => o.status.toLowerCase() === id).length;
 
   const baseFiltered = paymentMethodFilter === "all"
     ? statusFiltered
@@ -8406,17 +8535,37 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     setWholesaleModal({ items });
   }
 
+  const resetPaging = () => { setSelectedOrderIds(new Set()); setPage(1); };
+  const dateRangeLabel = (from: string, to: string) => dateRangeSummary(from, to).replace(/^(From|Until)/, word => word.toLowerCase());
+  const batchFilterLabel = ({ unallocated: "Not in a saved batch", open: "All open batches", queued: "Queued for next batch" } as Record<string, string>)[supplierBatches.filter]
+    ?? supplierBatches.batches.find(batch => batch.id === supplierBatches.filter)?.reference
+    ?? supplierBatches.openBatches.find(batch => batch.id === supplierBatches.filter)?.label ?? "Selected batch";
+  const dispatchFilterLabel = ({ awaiting: "Awaiting dispatch", dispatched: "Dispatched / shipped", delivered: "Delivered / completed" } as Record<string, string>)[dispatchFilter];
+  const activeFilterChips: { key: string; label: string; clear: () => void }[] = [
+    ...(supplierBatches.filter !== "all" ? [{ key: "batch", label: `Batch: ${batchFilterLabel}`, clear: () => { supplierBatches.setFilter("all"); resetPaging(); } }] : []),
+    ...(dispatchFilter !== "all" ? [{ key: "dispatch", label: `Dispatch: ${dispatchFilterLabel}`, clear: () => { setDispatchFilter("all"); resetPaging(); } }] : []),
+    ...(paymentMethodFilter !== "all" ? [{ key: "method", label: `Method: ${PAYMENT_METHOD_FILTERS.find(f => f.id === paymentMethodFilter)?.label ?? paymentMethodFilter}`, clear: () => { setPaymentMethodFilter("all"); setPage(1); } }] : []),
+    ...(creditFilter !== "all" ? [{ key: "credit", label: "Store credit applied", clear: () => { setCreditFilter("all"); setPage(1); } }] : []),
+    ...(countryFilter !== "all" ? [{ key: "country", label: `Country: ${_countryLabel(countryFilter)}`, clear: () => { setCountryFilter("all"); setPage(1); } }] : []),
+    ...(countryLegFilter !== "all" ? [{ key: "leg", label: `Sub-group: ${legs.find(l => l.id === countryLegFilter)?.countryName ?? countryLegFilter}`, clear: () => { setCountryLegFilter("all"); setPage(1); } }] : []),
+    ...(dateFrom || dateTo ? [{ key: "ordered", label: `Ordered ${dateRangeLabel(dateFrom, dateTo)}`, clear: () => { setDateFrom(""); setDateTo(""); setPage(1); } }] : []),
+    ...(payDateFrom || payDateTo ? [{ key: "paid", label: `Paid ${dateRangeLabel(payDateFrom, payDateTo)}`, clear: () => { setPayDateFrom(""); setPayDateTo(""); setPage(1); } }] : []),
+  ];
+  const allDisplayedOpen = displayOrders.length > 0 && displayOrders.every(o => openOrders.has(o.id));
+  // Filters tucked into the collapsible panel; shown as a count on the button.
+  const activeFilterCount = Number(Boolean(dateFrom || dateTo)) + Number(Boolean(payDateFrom || payDateTo))
+    + Number(creditFilter !== "all") + Number(paymentMethodFilter !== "all") + Number(countryFilter !== "all")
+    + Number(countryLegFilter !== "all") + Number(supplierBatches.filter !== "all") + Number(dispatchFilter !== "all");
+  const clearOrderFilters = () => {
+    setDateFrom(""); setDateTo(""); setPayDateFrom(""); setPayDateTo("");
+    setCreditFilter("all"); setPaymentMethodFilter("all"); setCountryFilter("all"); setCountryLegFilter("all");
+    supplierBatches.setFilter("all"); setDispatchFilter("all");
+    setSelectedOrderIds(new Set()); setPage(1);
+  };
+
   return (
-    <div className="space-y-4">
+    <div className="oo-page">
       {/* Vendor wholesale order modal */}
-      <div className="flex flex-wrap items-center gap-3" aria-label="Batch and dispatch filters">
-        <OrderBatchFilter model={supplierBatches} alwaysVisible includeOpenBatches onChange={value => {
-          supplierBatches.setFilter(value); setSelectedOrderIds(new Set()); setPage(1);
-        }} />
-        <OrderDispatchFilter value={dispatchFilter} onChange={value => {
-          setDispatchFilter(value); setSelectedOrderIds(new Set()); setPage(1);
-        }} />
-      </div>
       <AnimatePresence>
         {wholesaleModal && (
           <motion.div
@@ -8478,22 +8627,21 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
       </AnimatePresence>
 
       <PendingConfirmationsPanel gb={gb} onResolved={loadOrders} />
-      <div>
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-bold" style={{ color: "var(--t-text)" }}>Orders — {gb.name}</h2>
-          <div className="flex items-center gap-2">
+      <div className="oo-page">
+        <div className="oo-head">
+          <div>
+            <h2 className="oo-title">Orders</h2>
+            <p className="oo-subtitle">{gb.name}</p>
+          </div>
+          <div className="oo-actions">
+            <button type="button" onClick={openCreateOrder} className="oo-btn oo-btn--primary">
+              <Plus className="w-4 h-4" /> Create order
+            </button>
             {orders.length > 0 && (
-              <button
-                onClick={openVendorOrderModal}
-                className="h-8 px-3 rounded-xl text-xs font-bold flex items-center gap-1.5"
-                style={{ background: "#0f766e22", border: "1px solid #0f766e44", color: "#0f766e" }}
-              >
-                <Package className="w-3.5 h-3.5" /> Place Vendor Order
+              <button type="button" onClick={openVendorOrderModal} className="oo-btn">
+                <Package className="w-4 h-4" /> Place vendor order
               </button>
             )}
-            <button onClick={openCreateOrder} className="h-8 px-3 rounded-xl text-xs font-bold flex items-center gap-1.5" style={{ background: "var(--t-blue-10)", border: "1px solid var(--t-blue-15, rgba(27,58,122,0.15))", color: "var(--t-blue-deep)" }}>
-              <Plus className="w-3.5 h-3.5" /> Create Order
-            </button>
             {orders.length > 0 && (
               <button
                 onClick={async () => {
@@ -8511,18 +8659,18 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                     }
                   }
                 }}
-                className="h-8 px-3 rounded-xl text-xs font-bold flex items-center gap-1.5"
-                style={{ background: selectedOrderIds.size > 0 ? "var(--t-blue-10)" : "var(--t-surface2)", border: `1px solid ${selectedOrderIds.size > 0 ? "var(--t-blue-15, rgba(27,58,122,0.2))" : "var(--t-border)"}`, color: selectedOrderIds.size > 0 ? "var(--t-blue-deep)" : "var(--t-muted)" }}
+                type="button"
+                className={`oo-btn${selectedOrderIds.size > 0 ? " oo-btn--active" : ""}`}
               >
-                <Download className="w-3.5 h-3.5" />
-                {selectedOrderIds.size > 0 ? `Export Selected (${selectedOrderIds.size})` : "Export CSV"}
+                <Download className="w-4 h-4" />
+                {selectedOrderIds.size > 0 ? `Export selected (${selectedOrderIds.size})` : "Export CSV"}
               </button>
             )}
-            <button onClick={() => downloadOrgImportTemplate(gb.name)} className="h-8 px-3 rounded-xl text-xs font-bold flex items-center gap-1.5" style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-muted)" }}>
-              <FileText className="w-3.5 h-3.5" /> Template
+            <button type="button" onClick={() => importRef.current?.click()} disabled={importing} className="oo-btn">
+              {importing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />} Import CSV
             </button>
-            <button onClick={() => importRef.current?.click()} disabled={importing} className="h-8 px-3 rounded-xl text-xs font-bold flex items-center gap-1.5" style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-muted)" }}>
-              {importing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />} Import CSV
+            <button type="button" onClick={() => downloadOrgImportTemplate(gb.name)} className="oo-btn oo-btn--quiet" title="Download the CSV import template">
+              <FileText className="w-4 h-4" /> Template
             </button>
             <input ref={importRef} type="file" accept=".csv" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) handleImportCsv(f); e.target.value = ""; }} />
           </div>
@@ -8626,22 +8774,23 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
             </motion.div>
           )}
         </AnimatePresence>
-        <div className="flex flex-wrap gap-x-4 gap-y-2 mt-2">
-          <div><p className="text-[11px]" style={{ color: "var(--t-subtle)" }}>Total</p><p className="text-lg font-bold" style={{ color: "var(--t-text)" }}>{orders.length}</p></div>
-          <div><p className="text-[11px]" style={{ color: "var(--t-subtle)" }}>Confirmed Paid</p><p className="text-lg font-bold" style={{ color: "#16A34A" }}>{confirmedCount}</p></div>
-          <div><p className="text-[11px]" style={{ color: "var(--t-subtle)" }}>Revenue</p><p className="text-lg font-bold" style={{ color: "var(--t-text)" }}>{gb.currency} {totalRevenue.toFixed(2)}</p></div>
-          <div title={`${unpaidCount} ${unpaidCount === 1 ? "order" : "orders"} unpaid (excludes cancelled & draft)`}>
-            <p className="text-[11px]" style={{ color: "var(--t-subtle)" }}>Unpaid</p>
-            <p className="text-lg font-bold" style={{ color: totalUnpaid > 0 ? "#EA580C" : "var(--t-text)" }}>{gb.currency} {totalUnpaid.toFixed(2)}</p>
+        <div className="oo-stats" aria-label="Order totals">
+          <div className="oo-stat"><p className="oo-stat-label">Orders</p><p className="oo-stat-value">{orders.length}</p></div>
+          <div className="oo-stat oo-stat--good"><p className="oo-stat-label">Confirmed paid</p><p className="oo-stat-value">{confirmedCount}</p></div>
+          <div className="oo-stat"><p className="oo-stat-label">Revenue</p><p className="oo-stat-value"><small>{gb.currency}</small>{totalRevenue.toFixed(2)}</p></div>
+          <div className={`oo-stat${totalUnpaid > 0 ? " oo-stat--warn" : ""}`} title={`${unpaidCount} ${unpaidCount === 1 ? "order" : "orders"} unpaid (excludes cancelled & draft)`}>
+            <p className="oo-stat-label">Unpaid · {unpaidCount} order{unpaidCount === 1 ? "" : "s"}</p>
+            <p className="oo-stat-value"><small>{gb.currency}</small>{totalUnpaid.toFixed(2)}</p>
           </div>
-          <div title={`${tipCount} ${tipCount === 1 ? "order" : "orders"} tipped`}>
-            <p className="text-[11px]" style={{ color: "var(--t-subtle)" }}>Tips</p>
-            <p className="text-lg font-bold" style={{ color: totalTips > 0 ? "#D97706" : "var(--t-text)" }}>{gb.currency} {totalTips.toFixed(2)}</p>
+          <div className="oo-stat" title={`${tipCount} ${tipCount === 1 ? "order" : "orders"} tipped`}>
+            <p className="oo-stat-label">Tips · {tipCount} order{tipCount === 1 ? "" : "s"}</p>
+            <p className="oo-stat-value"><small>{gb.currency}</small>{totalTips.toFixed(2)}</p>
           </div>
         </div>
       </div>
 
-      {/* OOS Management Panel */}
+      {/* Order tools: the multiple-orders review and the out-of-stock panel, side by side */}
+      <div className={`oo-utility${showOosPanel ? " is-oos-open" : ""}`}>
       <GbMultipleOrderNotice people={multiplePeople} checked={multipleOnly}
         onChange={value => {
           setMultipleOnly(value);
@@ -8650,16 +8799,18 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
           setConfirmBulkDelete(false);
         }} />
       {gb.organiserCanMarkOos !== false && (
-      <div className="rounded-xl overflow-hidden" style={{ border: "1px solid rgba(220,38,38,0.3)" }}>
+      <div className="oo-oos">
         <button
-          className="w-full flex items-center justify-between px-4 py-3 text-left"
-          style={{ background: "rgba(220,38,38,0.03)" }}
+          type="button"
+          className="oo-oos-toggle"
+          aria-expanded={showOosPanel}
           onClick={() => { setShowOosPanel(p => !p); setOosResult(null); setOosError(""); setUnmkResult(null); setUnmkError(""); }}
         >
-          <div className="flex items-center gap-2">
-            <span className="text-[9px] font-bold px-2 py-0.5 rounded-full" style={{ background: "rgba(220,38,38,0.1)", color: "#DC2626" }}>OOS</span>
-            <span className="text-sm font-semibold" style={{ color: "var(--t-text)" }}>Mark / Restore Out of Stock</span>
-          </div>
+          <span className="oo-tool-icon oo-tool-icon--red" aria-hidden="true"><Package className="w-4 h-4" /></span>
+          <span className="oo-tool-text">
+            <strong>Out of stock</strong>
+            <small>Mark a product out of stock, or restore it, across every order</small>
+          </span>
           {showOosPanel
             ? <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ color: "var(--t-muted)" }}><path d="m18 15-6-6-6 6"/></svg>
             : <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ color: "var(--t-muted)" }}><path d="m6 9 6 6 6-6"/></svg>
@@ -8825,250 +8976,132 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
       </div>
       )}
 
-      {/* Search bar + date range */}
-      <div className="flex flex-wrap gap-2 items-center">
-        <div className="relative flex-1 min-w-48">
-          <input
-            value={search}
-            onChange={e => { setSearch(e.target.value); setPage(1); }}
-            placeholder="Search by code, @username or amount…"
-            className="w-full h-9 pl-9 pr-3 rounded-xl text-xs"
-            style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-text)", outline: "none" }}
-          />
-          <span className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" style={{ color: "var(--t-subtle)" }}>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-          </span>
-          {search && (
-            <button onClick={() => setSearch("")} className="absolute right-3 top-1/2 -translate-y-1/2" style={{ color: "var(--t-subtle)" }}>
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-        {/* Order date range */}
-        <div className="flex items-center gap-1.5 h-9 px-2.5 rounded-xl text-xs" style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-text)" }}>
-          <Calendar className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--t-subtle)" }} />
-          <span className="text-[10px] whitespace-nowrap" style={{ color: "var(--t-subtle)" }}>Order</span>
-          <input
-            type="date"
-            value={dateFrom}
-            onChange={e => { setDateFrom(e.target.value); setPage(1); }}
-            className="text-xs bg-transparent focus:outline-none w-28"
-            style={{ color: "var(--t-text)" }}
-            title="Order date from"
-          />
-          <span style={{ color: "var(--t-subtle)" }}>–</span>
-          <input
-            type="date"
-            value={dateTo}
-            onChange={e => { setDateTo(e.target.value); setPage(1); }}
-            className="text-xs bg-transparent focus:outline-none w-28"
-            style={{ color: "var(--t-text)" }}
-            title="Order date to"
-          />
-          {(dateFrom || dateTo) && (
-            <button type="button" onClick={() => { setDateFrom(""); setDateTo(""); setPage(1); }} style={{ color: "var(--t-subtle)" }}>
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-        {/* Payment date range */}
-        <div className="flex items-center gap-1.5 h-9 px-2.5 rounded-xl text-xs" style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-text)" }}>
-          <Calendar className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--t-subtle)" }} />
-          <span className="text-[10px] whitespace-nowrap" style={{ color: "var(--t-subtle)" }}>Paid</span>
-          <input
-            type="date"
-            value={payDateFrom}
-            onChange={e => { setPayDateFrom(e.target.value); setPage(1); }}
-            className="text-xs bg-transparent focus:outline-none w-28"
-            style={{ color: "var(--t-text)" }}
-            title="Payment date from"
-          />
-          <span style={{ color: "var(--t-subtle)" }}>–</span>
-          <input
-            type="date"
-            value={payDateTo}
-            onChange={e => { setPayDateTo(e.target.value); setPage(1); }}
-            className="text-xs bg-transparent focus:outline-none w-28"
-            style={{ color: "var(--t-text)" }}
-            title="Payment date to"
-          />
-          {(payDateFrom || payDateTo) && (
-            <button type="button" onClick={() => { setPayDateFrom(""); setPayDateTo(""); setPage(1); }} style={{ color: "var(--t-subtle)" }}>
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-        {/* Sort */}
-        <select
-          value={sortBy}
-          aria-label="Sort orders"
-          onChange={e => { setSortBy(e.target.value as any); setPage(1); }}
-          className="h-9 px-2.5 rounded-xl text-xs focus:outline-none"
-          style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-text)" }}
-        >
-          <option value="order_desc">Newest order</option>
-          <option value="order_asc">Oldest order</option>
-          <option value="pay_desc">Most recent paid</option>
-          <option value="pay_asc">First paid</option>
-          <option value="amount_asc">Amount: smallest first</option>
-          <option value="amount_desc">Amount: largest first</option>
-        </select>
       </div>
 
-      {/* ── Status filter — pills on desktop, dropdown on mobile ── */}
-      <div className="sm:hidden grid grid-cols-2 gap-2">
-        <select value={filter} onChange={e => { setFilter(e.target.value); setPage(1); }}
-          className="h-9 px-3 rounded-xl text-[12px] font-semibold w-full appearance-none"
-          style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>
-          {[{ id: "all", label: "All Statuses" }, { id: "paid", label: "Paid" }, { id: "unpaid", label: "Unpaid" }, { id: "pending_confirmation", label: "Pending Confirmation" }, { id: "test-payments", label: "Test Sent / Test OK" }, { id: "submitted", label: "Submitted" }, { id: "shipped", label: "Shipped" }, { id: "cancelled_refunded", label: "Cancelled/Refunded" }].map(f => (
-            <option key={f.id} value={f.id}>{f.label}</option>
-          ))}
-        </select>
-         <select value={paymentMethodFilter} onChange={e => { setPaymentMethodFilter(e.target.value as any); setPage(1); }}
-          className="h-9 px-3 rounded-xl text-[12px] font-semibold w-full appearance-none"
-          style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>
-          {[{ id: "all", label: "All Methods" }, { id: "revolut", label: "Revolut" }, { id: "paypal", label: "PayPal" }, { id: "bank_transfer", label: "Bank transfer" }, { id: "anonpay", label: "AnonPay" }, { id: "manual", label: "Crypto" }].map(f => (
-            <option key={f.id} value={f.id}>{f.label}</option>
-          ))}
-        </select>
-        <select value={creditFilter} onChange={e => { setCreditFilter(e.target.value as "all" | "applied"); setPage(1); }}
-          className="h-9 px-3 rounded-xl text-[12px] font-semibold w-full appearance-none"
-          style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>
-          <option value="all">All Credit</option>
-          <option value="applied">Credit Applied</option>
-        </select>
-        <select value={countryFilter} onChange={e => { setCountryFilter(e.target.value); setPage(1); }}
-          className="h-9 px-3 rounded-xl text-[12px] font-semibold w-full appearance-none"
-          style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>
-          <option value="all">All Countries</option>
-          {uniqueCountries.map(c => <option key={c} value={c}>{c}</option>)}
-        </select>
-        {gb.countryLegsEnabled && legs.length > 0 && (
-          <select value={countryLegFilter} onChange={e => { setCountryLegFilter(e.target.value); setPage(1); }}
-            className="h-9 px-3 rounded-xl text-[12px] font-semibold w-full appearance-none"
-            style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>
-            <option value="all">All Sub-groups</option>
-            {legs.map(l => <option key={l.id} value={l.id}>{l.countryCode} — {l.countryName}</option>)}
-          </select>
-        )}
-      </div>
-
-      {/* ── Status pills — desktop only ── */}
-      <div className="hidden sm:flex gap-1.5 flex-wrap">
-        {[{ id: "all", label: "All" }, { id: "paid", label: "Paid" }, { id: "unpaid", label: "Unpaid" }, { id: "pending_confirmation", label: "Pending Confirmation" }, { id: "test-payments", label: "Test Sent / Test OK" }, { id: "submitted", label: "Submitted" }, { id: "shipped", label: "Shipped" }, { id: "cancelled_refunded", label: "Cancelled/Refunded" }].map(f => {
-          const isActive = filter === f.id;
-          const isPending = f.id === "pending_confirmation";
-          return (
-            <button
-              key={f.id}
-              onClick={() => { setFilter(f.id); setPage(1); }}
-              className="h-7 px-3 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5"
-              style={{
-                background: isActive ? (isPending ? "#D97706" : "var(--t-blue-deep)") : isPending && pendingConfirmationCount > 0 ? "rgba(217,119,6,0.1)" : "var(--t-surface2)",
-                color: isActive ? "#fff" : isPending && pendingConfirmationCount > 0 ? "#D97706" : "var(--t-muted)",
-                border: `1px solid ${isActive ? "transparent" : isPending && pendingConfirmationCount > 0 ? "rgba(217,119,6,0.35)" : "var(--t-border)"}`,
-              }}
-            >
-              {f.label}
-              {isPending && pendingConfirmationCount > 0 && (
-                <span className="text-[9px] font-black px-1 py-0.5 rounded-full min-w-[16px] text-center leading-none" style={{ background: isActive ? "rgba(255,255,255,0.25)" : "rgba(217,119,6,0.2)", color: isActive ? "#fff" : "#D97706" }}>
-                  {pendingConfirmationCount}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-      <div className="hidden sm:flex gap-1.5 flex-wrap items-center">
-        <span className="text-[10px] font-semibold uppercase tracking-widest" style={{ color: "var(--t-subtle)" }}>Credit</span>
-        {[
-          { id: "all" as const, label: "All", count: orders.length },
-          { id: "applied" as const, label: "Applied", count: orders.filter(o => hasAppliedCredit(o.creditsApplied)).length },
-        ].map(f => {
-          const isActive = creditFilter === f.id;
-          return (
-            <button key={f.id} onClick={() => { setCreditFilter(f.id); setPage(1); }}
-              className="h-7 px-3 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5"
-              style={{
-                background: isActive ? "var(--t-blue-deep)" : "var(--t-surface2)",
-                color: isActive ? "#fff" : "var(--t-muted)",
-                border: `1px solid ${isActive ? "transparent" : "var(--t-border)"}`,
-              }}>
-              {f.label}
-              <span className="text-[9px] font-black px-1 py-0.5 rounded-full leading-none" style={{ background: isActive ? "rgba(255,255,255,0.25)" : "rgba(0,0,0,0.1)", color: isActive ? "#fff" : "var(--t-muted)" }}>{f.count}</span>
-            </button>
-          );
-        })}
-      </div>
-      <div className="hidden sm:flex gap-1.5 flex-wrap">
-        {([
-          { id: "all", label: "All Methods", bg: "var(--t-blue-deep)", inactive: "var(--t-surface2)", text: "var(--t-muted)" },
-          { id: "revolut", label: "Revolut", bg: "#0666EB", inactive: "rgba(6,102,235,0.1)", text: "#0666EB" },
-          { id: "paypal", label: "PayPal", bg: "#003087", inactive: "rgba(0,48,135,0.08)", text: "#003087" },
-          { id: "bank_transfer", label: "Bank transfer", bg: "#1B3A7A", inactive: "var(--t-surface2)", text: "var(--t-text)" },
-          { id: "anonpay", label: "AnonPay", bg: "#F97316", inactive: "rgba(249,115,22,0.1)", text: "#F97316" },
-          { id: "manual", label: "Crypto", bg: "#64748B", inactive: "var(--t-surface2)", text: "var(--t-muted)" },
-        ] as const).map(f => {
-          const isActive = paymentMethodFilter === f.id;
-          const count = f.id === "all" ? orders.length : orders.filter(o => o.paymentMethod === f.id).length;
-          return (
-            <button key={f.id} onClick={() => { setPaymentMethodFilter(f.id); setPage(1); }}
-              className="h-7 px-3 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5"
-              style={{
-                background: isActive ? f.bg : f.inactive,
-                color: isActive ? "#fff" : f.text,
-                border: `1px solid ${isActive ? "transparent" : "var(--t-border)"}`,
-              }}>
-              {f.label}
-              <span className="text-[9px] font-black px-1 py-0.5 rounded-full leading-none" style={{ background: isActive ? "rgba(255,255,255,0.25)" : "rgba(0,0,0,0.1)", color: isActive ? "#fff" : f.text }}>{count}</span>
-            </button>
-          );
-        })}
-      </div>
-      <div className="hidden sm:flex gap-1.5 flex-wrap items-center">
-        <span className="text-[10px] font-semibold uppercase tracking-widest" style={{ color: "var(--t-subtle)" }}>Country</span>
-        {[{ id: "all", label: "All" }, ...uniqueCountries.map(c => ({ id: c, label: _countryLabel(c) }))].map(f => {
-          const isActive = countryFilter === f.id;
-          const rawVals = f.id === "all" ? [] : _countryRawValues(f.id);
-          const count = f.id === "all" ? orders.length : orders.filter(o => rawVals.includes(o.shippingCountry ?? o.accountCountry ?? "")).length;
-          return (
-            <button key={f.id} onClick={() => { setCountryFilter(f.id); setPage(1); }}
-              className="h-7 px-3 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5"
-              style={{
-                background: isActive ? "var(--t-blue-deep)" : "var(--t-surface2)",
-                color: isActive ? "#fff" : "var(--t-muted)",
-                border: `1px solid ${isActive ? "transparent" : "var(--t-border)"}`,
-              }}>
-              {f.label}
-              <span className="text-[9px] font-black px-1 py-0.5 rounded-full leading-none" style={{ background: isActive ? "rgba(255,255,255,0.25)" : "rgba(0,0,0,0.1)", color: isActive ? "#fff" : "var(--t-muted)" }}>{count}</span>
-            </button>
-          );
-        })}
-        {uniqueCountries.length === 0 && (
-          <span className="text-[11px]" style={{ color: "var(--t-subtle)" }}>No country data on orders yet</span>
-        )}
-      </div>
-      {gb.countryLegsEnabled && legs.length > 0 && (
-        <div className="hidden sm:flex gap-1.5 flex-wrap items-center">
-          <span className="text-[10px] font-semibold uppercase tracking-widest" style={{ color: "var(--t-subtle)" }}>Sub-group</span>
-          {[{ id: "all", label: "All" }, ...legs.map(l => ({ id: l.id, label: `${l.countryCode} — ${l.countryName}` }))].map(f => {
-            const isActive = countryLegFilter === f.id;
-            const count = f.id === "all" ? orders.length : orders.filter(o => o.countryLegId === f.id).length;
+      {/* ── Filters: status tabs, search + sort, and a collapsible panel for the rest ── */}
+      <div className="oo-card">
+        <div className="oo-tabs" role="tablist" aria-label="Filter orders by status">
+          {[{ id: "all", label: "All" }, { id: "paid", label: "Paid" }, { id: "unpaid", label: "Unpaid" }, { id: "pending_confirmation", label: "Pending confirmation" }, { id: "test-payments", label: "Test sent / Test OK" }, { id: "submitted", label: "Submitted" }, { id: "shipped", label: "Shipped" }, { id: "cancelled_refunded", label: "Cancelled / Refunded" }].map(f => {
+            const needsAttention = f.id === "pending_confirmation" && pendingConfirmationCount > 0;
             return (
-              <button key={f.id} onClick={() => { setCountryLegFilter(f.id); setPage(1); }}
-                className="h-7 px-3 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5"
-                style={{
-                  background: isActive ? "var(--t-blue-deep)" : "var(--t-surface2)",
-                  color: isActive ? "#fff" : "var(--t-muted)",
-                  border: `1px solid ${isActive ? "transparent" : "var(--t-border)"}`,
-                }}>
+              <button key={f.id} type="button" role="tab" aria-selected={filter === f.id}
+                className={`oo-tab${needsAttention ? " oo-tab--attention" : ""}`}
+                onClick={() => { setFilter(f.id); setPage(1); }}>
                 {f.label}
-                <span className="text-[9px] font-black px-1 py-0.5 rounded-full leading-none" style={{ background: isActive ? "rgba(255,255,255,0.25)" : "rgba(0,0,0,0.1)", color: isActive ? "#fff" : "var(--t-muted)" }}>{count}</span>
+                <span className="oo-count" data-empty={statusTabCount(f.id) === 0 || undefined}>{statusTabCount(f.id)}</span>
               </button>
             );
           })}
         </div>
-      )}
+        <div className="oo-toolbar">
+          <div className="oo-search">
+            <Search className="w-4 h-4 oo-search-icon" />
+            <input
+              value={search}
+              onChange={e => { setSearch(e.target.value); setPage(1); }}
+              placeholder="Search by code, @username or amount…"
+              aria-label="Search orders"
+            />
+            {search && (
+              <button type="button" onClick={() => setSearch("")} className="oo-icon-btn oo-search-clear" aria-label="Clear search">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          {/* Batch filter lives beside the search: it is the filter organisers reach for most. */}
+          <div className="oo-toolbar-batch">
+            <OrderBatchFilter model={supplierBatches} alwaysVisible includeOpenBatches onChange={value => {
+              supplierBatches.setFilter(value); setSelectedOrderIds(new Set()); setPage(1);
+            }} />
+          </div>
+          <select
+            value={sortBy}
+            aria-label="Sort orders"
+            onChange={e => { setSortBy(e.target.value as any); setPage(1); }}
+            className="oo-select"
+          >
+            <option value="order_desc">Newest order</option>
+            <option value="order_asc">Oldest order</option>
+            <option value="pay_desc">Most recent paid</option>
+            <option value="pay_asc">First paid</option>
+            <option value="amount_asc">Amount: smallest first</option>
+            <option value="amount_desc">Amount: largest first</option>
+          </select>
+          <button type="button" className={`oo-btn${filtersOpen || activeFilterCount > 0 ? " oo-btn--active" : ""}`}
+            aria-expanded={filtersOpen} aria-controls="organiser-order-filters" onClick={() => setFiltersOpen(open => !open)}>
+            <SlidersHorizontal className="w-4 h-4" /> Filters
+            {activeFilterCount > 0 && <span className="oo-count">{activeFilterCount}</span>}
+          </button>
+        </div>
+        {/* Active filters stay visible as removable chips, even with the panel closed. */}
+        {activeFilterChips.length > 0 && (
+          <div className="oo-active-filters" aria-label="Active filters">
+            {activeFilterChips.map(chip => (
+              <button key={chip.key} type="button" className="oo-filter-chip" onClick={chip.clear} title={`Remove filter: ${chip.label}`}>
+                <span>{chip.label}</span><X className="w-3 h-3" aria-hidden="true" />
+              </button>
+            ))}
+            <button type="button" className="oo-btn oo-btn--quiet" onClick={clearOrderFilters}>Clear all</button>
+          </div>
+        )}
+        {filtersOpen && (
+          <div className="oo-filter-panel" id="organiser-order-filters">
+            <div className="oo-filter-grid">
+              <div className="oo-field oo-field--component">
+                <OrderDispatchFilter value={dispatchFilter} onChange={value => {
+                  setDispatchFilter(value); setSelectedOrderIds(new Set()); setPage(1);
+                }} />
+              </div>
+              <label className="oo-field">
+                <span>Payment method</span>
+                <select value={paymentMethodFilter} onChange={e => { setPaymentMethodFilter(e.target.value as any); setPage(1); }}>
+                  {PAYMENT_METHOD_FILTERS.map(f => (
+                    <option key={f.id} value={f.id}>
+                      {f.label} ({f.id === "all" ? orders.length : orders.filter(o => o.paymentMethod === f.id).length})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="oo-field">
+                <span>Store credit</span>
+                <select value={creditFilter} onChange={e => { setCreditFilter(e.target.value as "all" | "applied"); setPage(1); }}>
+                  <option value="all">Any ({orders.length})</option>
+                  <option value="applied">Credit applied ({orders.filter(o => hasAppliedCredit(o.creditsApplied)).length})</option>
+                </select>
+              </label>
+              <label className="oo-field">
+                <span>Country</span>
+                <select value={countryFilter} onChange={e => { setCountryFilter(e.target.value); setPage(1); }} disabled={uniqueCountries.length === 0}>
+                  <option value="all">{uniqueCountries.length === 0 ? "No country data yet" : `All countries (${orders.length})`}</option>
+                  {uniqueCountries.map(c => {
+                    const rawVals = _countryRawValues(c);
+                    return <option key={c} value={c}>{_countryLabel(c)} ({orders.filter(o => rawVals.includes(o.shippingCountry ?? o.accountCountry ?? "")).length})</option>;
+                  })}
+                </select>
+              </label>
+              {gb.countryLegsEnabled && legs.length > 0 && (
+                <label className="oo-field">
+                  <span>Sub-group</span>
+                  <select value={countryLegFilter} onChange={e => { setCountryLegFilter(e.target.value); setPage(1); }}>
+                    <option value="all">All sub-groups ({orders.length})</option>
+                    {legs.map(l => <option key={l.id} value={l.id}>{l.countryCode} — {l.countryName} ({orders.filter(o => o.countryLegId === l.id).length})</option>)}
+                  </select>
+                </label>
+              )}
+              <DateRangeField label="Ordered between" from={dateFrom} to={dateTo}
+                onChange={(from, to) => { setDateFrom(from); setDateTo(to); setPage(1); }} />
+              <DateRangeField label="Paid between" from={payDateFrom} to={payDateTo}
+                onChange={(from, to) => { setPayDateFrom(from); setPayDateTo(to); setPage(1); }} />
+            </div>
+            <div className="oo-filter-foot">
+              <span role="status">Showing <strong>{filteredOrders.length}</strong> of {orders.length} order{orders.length === 1 ? "" : "s"}</span>
+              <span className="oo-spacer" />
+              {activeFilterCount > 0 && <button type="button" className="oo-btn oo-btn--quiet" onClick={clearOrderFilters}>Clear all</button>}
+              <button type="button" className="oo-btn oo-btn--primary" onClick={() => setFiltersOpen(false)}>Done</button>
+            </div>
+          </div>
+        )}
+      </div>
       {/* ── Add Intl Shipping Panel (visible when a specific country is filtered) ── */}
       {countryFilter !== "all" && (
         <div className="rounded-xl overflow-hidden" style={{ border: "1px solid rgba(27,58,122,0.25)", background: "rgba(27,58,122,0.04)" }}>
@@ -9123,7 +9156,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                   >
                     <option value="">— Choose a rate —</option>
                     {(() => {
-                      const sym = gb.currency === "USD" ? "$" : gb.currency === "EUR" ? "€" : "£";
+                      const sym = currencyPrefix(gb.currency);
                       const sizeMap = new Map(intlShipParcelSizes.map(s => [s.id, s]));
                       const grouped = new Map<string, typeof intlShipRates>();
                       for (const r of intlShipRates) {
@@ -9217,7 +9250,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
               {intlShipResult && (
                 <p className="text-xs font-medium px-3 py-2 rounded-lg" style={{ background: "rgba(5,150,105,0.08)", border: "1px solid rgba(5,150,105,0.2)", color: "#059669" }}>
                   Done — shipping applied to {intlShipResult.updatedCount} order{intlShipResult.updatedCount !== 1 ? "s" : ""}
-                  {" "}({intlShipResult.currency === "USD" ? "$" : intlShipResult.currency === "EUR" ? "€" : "£"}{Number(intlShipResult.ratePrice).toFixed(2)} each)
+                  {" "}({currencyPrefix(intlShipResult.currency || gb.currency)}{Number(intlShipResult.ratePrice).toFixed(2)} each)
                   {" — "}
                   {intlShipResult.paid ? "marked paid" : "added to outstanding balance"}
                 </p>
@@ -9238,11 +9271,11 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
 
       {filteredOrders.length === 0 && <div className="flex flex-col items-center py-12 space-y-2"><ShoppingBag className="w-8 h-8" style={{ color: "var(--t-border)" }} /><p className="text-sm" style={{ color: "var(--t-subtle)" }}>No orders{q ? " matching your search" : ""}</p></div>}
       {filteredOrders.length > 0 && (
-        <div className="flex items-center gap-2 py-1">
+        <div className="oo-list-head">
           <label className="flex items-center gap-2 cursor-pointer select-none">
             <input
               type="checkbox"
-              className="w-3.5 h-3.5 rounded accent-blue-600"
+              className="oo-check"
               checked={filteredOrders.length > 0 && filteredOrders.every(o => selectedOrderIds.has(o.id))}
               onChange={e => {
                 setSelectedOrderIds(prev => {
@@ -9253,7 +9286,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                 });
               }}
             />
-            <span className="text-[11px] font-semibold" style={{ color: "var(--t-muted)" }}>
+            <span className="text-[13px] font-semibold" style={{ color: selectedOrderIds.size > 0 ? "var(--t-text)" : "var(--t-muted)" }}>
               {selectedOrderIds.size > 0 ? `${selectedOrderIds.size} selected` : `Select all (${filteredOrders.length})`}
             </span>
           </label>
@@ -9263,13 +9296,8 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                 label={`Mark ${selectedOrderIds.size} as paid`}
                 onSaved={() => { loadOrders(); setSelectedOrderIds(new Set()); }} />
               <button
-                className="text-[11px] font-semibold underline"
-                style={{ color: "var(--t-subtle)" }}
-                onClick={() => setSelectedOrderIds(new Set())}
-              >Clear</button>
-              <button
-                className="h-6 px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1"
-                style={{ background: "var(--t-blue-10)", border: "1px solid var(--t-blue-15, rgba(27,58,122,0.2))", color: "var(--t-blue-deep)" }}
+                type="button"
+                className="oo-btn oo-btn--active"
                 onClick={() => {
                   setBulkAddOpen(v => !v);
                   setBulkAddResult(null);
@@ -9282,14 +9310,15 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                   }
                 }}
               >
-                <Plus className="w-3 h-3" /> Add Product to Selected
+                <Plus className="w-4 h-4" /> Add product
               </button>
               {gb.organiserCanDeleteOrders && (
                 confirmBulkDelete ? (
                   <>
                     <button
-                      className="h-6 px-2.5 rounded-lg text-[11px] font-bold text-white flex items-center gap-1 disabled:opacity-50"
-                      style={{ background: "#DC2626" }}
+                      type="button"
+                      className="oo-btn"
+                      style={{ background: "#DC2626", borderColor: "transparent", color: "#fff" }}
                       disabled={bulkDeleting}
                       onClick={deleteSelectedOrgOrders}
                     >
@@ -9297,8 +9326,8 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                       {bulkDeleting ? "Deleting…" : `Confirm delete ${selectedOrderIds.size}`}
                     </button>
                     <button
-                      className="h-6 px-2 text-[11px] font-semibold"
-                      style={{ color: "var(--t-muted)" }}
+                      type="button"
+                      className="oo-btn oo-btn--quiet"
                       disabled={bulkDeleting}
                       onClick={() => { setConfirmBulkDelete(false); setBulkDeleteError(""); }}
                     >
@@ -9307,16 +9336,29 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                   </>
                 ) : (
                   <button
-                    className="h-6 px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1"
-                    style={{ background: "rgba(220,38,38,0.07)", border: "1px solid rgba(220,38,38,0.2)", color: "#DC2626" }}
+                    type="button"
+                    className="oo-btn"
+                    style={{ color: "#DC2626", borderColor: "rgba(220,38,38,0.3)" }}
                     onClick={() => { setConfirmBulkDelete(true); setBulkDeleteError(""); }}
                   >
-                    <Trash2 className="w-3 h-3" /> Delete Selected
+                    <Trash2 className="w-4 h-4" /> Delete Selected
                   </button>
                 )
               )}
+              <button type="button" className="oo-btn oo-btn--quiet" onClick={() => setSelectedOrderIds(new Set())}>Clear selection</button>
             </>
           )}
+          <span className="oo-spacer" />
+          <ul className="oo-legend" aria-label="Order colour key">
+            <li data-tone="unpaid">Unpaid</li>
+            <li data-tone="owing">Owing</li>
+            <li data-tone="multiple">Multiple orders</li>
+            <li data-tone="paid">Paid</li>
+          </ul>
+          <button type="button" className="oo-btn oo-btn--quiet"
+            onClick={() => setOpenOrders(allDisplayedOpen ? new Set() : new Set(displayOrders.map(o => o.id)))}>
+            {allDisplayedOpen ? "Collapse all" : "Expand all"}
+          </button>
         </div>
       )}
       {bulkDeleteError && (
@@ -9367,17 +9409,26 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
               {bulkAddSubmitting ? "Adding…" : "Confirm"}
             </button>
           </div>
+          <AddedProductPaymentRequest idPrefix="bulk-add" scope="bulk" currency={gb.currency}
+            productsTotal={bulkAddProductsTotal()} value={bulkAddPayment} onChange={setBulkAddPayment} />
           {bulkAddError && <p className="text-[11px] font-medium" style={{ color: "#dc2626" }}>{bulkAddError}</p>}
           {bulkAddResult && (
             <p className="text-[11px] font-medium" style={{ color: bulkAddResult.added > 0 ? "#16a34a" : "var(--t-muted)" }}>
               {bulkAddResult.added > 0
-                ? `✓ Added "${bulkAddResult.productName}" to ${bulkAddResult.added} order${bulkAddResult.added !== 1 ? "s" : ""}${bulkAddResult.skipped > 0 ? ` (${bulkAddResult.skipped} already had it)` : ""}`
+                ? `✓ Added "${bulkAddResult.productName}" to ${bulkAddResult.added} order${bulkAddResult.added !== 1 ? "s" : ""}${bulkAddResult.skipped > 0 ? ` (${bulkAddResult.skipped} already had it)` : ""}${bulkAddResult.paymentRequested ? ` · payment requested on ${bulkAddResult.paymentRequested} paid order${bulkAddResult.paymentRequested !== 1 ? "s" : ""}` : ""}`
                 : `All selected orders already have "${bulkAddResult.productName}"`}
             </p>
           )}
         </div>
       )}
-      <div className="space-y-4">
+      <div className="oo-list">
+        {displayOrders.length > 0 && (
+          <div className="oo-cols" aria-hidden="true">
+            <span />
+            <span>Order</span><span>Customer</span><span>Payment</span><span>Status</span><span style={{ textAlign: "right" }}>Total</span>
+            <span />
+          </div>
+        )}
         {displayOrders.map((o, _idx) => {
           const _d = new Date(o.createdAt);
           const date = _d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })
@@ -9385,9 +9436,40 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
           const isPaid = o.paymentStatus === "confirmed";
           const isTestPaid = o.paymentStatus === "test_confirmed";
           const isEditing = editOpen.has(o.id);
+          const isOpen = openOrders.has(o.id);
           const edit = edits[o.id];
+          const qrPending = Boolean(o.hasInpostQr && !o.inpostQrCode);
+          // The same customer's other separate orders in this group buy (not add-ons, drafts or cancelled).
+          const personKey = (x: OrgOrder) => x.telegramUsername.trim().replace(/^@+/, "").toLowerCase();
+          // Includes add-ons already linked to this order, so a combined order still shows everything in one place.
+          const siblingOrders = isOpen
+            ? orders.filter(x => x.id !== o.id && (x.additionOfOrderId === o.id
+              || (isMultipleGbOrder(o) && isMultipleGbOrder(x) && personKey(x) === personKey(o)))) : [];
+          const itemCount = o.lineItems.reduce((s, li) => s + li.quantity, 0);
+          const owesBalance = o.amountDue > 0 && o.balancePaymentStatus !== "confirmed" && o.balancePaymentStatus !== "waived";
+          const payment: { label: string; tone: string; hollow?: boolean } = isPaid ? { label: "Paid", tone: "success" }
+            : isTestPaid ? { label: "Test paid", tone: "warning" }
+            : o.paymentStatus === "pending_confirmation" ? { label: "Awaiting confirmation", tone: "warning" }
+            : o.paymentStatus === "test_ready" ? { label: "Test sent", tone: "info" }
+            : o.paymentStatus === "failed" ? { label: "Payment failed", tone: "danger" }
+            : o.paymentStatus === "refunded" ? { label: "Refunded", tone: "neutral" }
+            : o.paymentStatus === "unpaid" ? { label: "Unpaid", tone: "danger" }
+            : { label: o.paymentStatus.replace(/_/g, " "), tone: "neutral" };
+          // First recorded on-chain payment, for a one-click explorer link in the row.
+          const explorerLinks = orderTransactionReferences(o).flatMap(tx => {
+            const url = transactionExplorer(tx.txid, tx.network);
+            return url ? [{ url, label: tx.label, site: url.includes("solscan") ? "Solscan" : "Etherscan" }] : [];
+          });
+          const explorerLink = explorerLinks.find(link => link.label === "Payment") ?? explorerLinks[0] ?? null;
+          // Left colour stripe, most urgent first: unpaid, then owing, then multiple orders, then paid.
+          const orderTone = ["Cancelled", "Refunded"].includes(o.status) || o.paymentStatus === "refunded" ? "closed"
+            : !isPaid && !isTestPaid ? "unpaid"
+            : owesBalance || isTestPaid ? "owing"
+            : isMultipleGbOrder(o) ? "multiple"
+            : "paid";
+          const fulfilmentTone = o.status === "Cancelled" ? "danger" : o.status === "Shipped" || o.status === "Completed" ? "success"
+            : o.status === "Processing" ? "info" : "neutral";
           const pmLabel = (m: string) => m === "bank_transfer" ? "Bank transfer" : m === "revolut" ? "Revolut" : m === "paypal" ? "PayPal" : m === "anonpay" ? "AnonPay" : "Crypto";
-          const pmColor = (m: string) => m === "revolut" ? "#0666EB" : m === "paypal" ? "#003087" : m === "anonpay" ? "#F97316" : "#64748B";
           const thisCountry = o.shippingCountry ?? o.accountCountry ?? "";
           const thisCanonical = thisCountry ? _canonicalCountry(thisCountry) : "";
           const prevCountry = _idx > 0 ? (displayOrders[_idx - 1].shippingCountry ?? displayOrders[_idx - 1].accountCountry ?? "") : null;
@@ -9398,317 +9480,426 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
           return (
             <React.Fragment key={o.id}>
               {showHeader && (
-                <div className="flex items-center gap-2 pb-1" style={{ marginTop: _idx > 0 ? 12 : 0 }}>
-                  <span className="text-[10px] font-bold uppercase tracking-widest shrink-0" style={{ color: "var(--t-muted)" }}>{resolveCountry(thisCountry) || "Unknown"}</span>
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0" style={{ background: "var(--t-blue-10)", color: "var(--t-blue-deep)" }}>{countryGroupCount}</span>
-                  <div className="flex-1 h-px" style={{ background: "var(--t-border)" }} />
+                <div className="oo-group-head" style={{ marginTop: _idx > 0 ? 8 : 0 }}>
+                  <span>{resolveCountry(thisCountry) || "Unknown"}</span>
+                  <span className="oo-count" style={{ color: "var(--t-blue-deep)" }}>{countryGroupCount}</span>
+                  <i />
                 </div>
               )}
-            <div id={`organiser-order-${o.id}`} className={`rounded-2xl overflow-hidden scroll-mt-4${isMultipleGbOrder(o) ? " gb-multiple-order-row" : ""}`} style={{ background: "var(--t-surface)", border: "1px solid var(--t-border)", borderInlineStart: isMultipleGbOrder(o) ? "3px solid #E9A020" : undefined }}>
-              {/* ── Header strip ── */}
-              <div style={{ borderBottom: "1px solid rgba(255,255,255,0.06)", background: selectedOrderIds.has(o.id) ? "rgba(27,58,122,0.10)" : "var(--t-surface2)" }}>
-                {/* Row 1: badges + tx */}
-                <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 14px 0", flexWrap: "wrap" }}>
-                  <input
-                    type="checkbox"
-                    className="w-3.5 h-3.5 rounded accent-blue-600 shrink-0 cursor-pointer"
-                    checked={selectedOrderIds.has(o.id)}
-                    onChange={e => {
-                      setSelectedOrderIds(prev => {
-                        const next = new Set(prev);
-                        if (e.target.checked) next.add(o.id); else next.delete(o.id);
-                        return next;
-                      });
-                    }}
-                    onClick={ev => ev.stopPropagation()}
-                  />
-                  <span style={{ fontFamily: "monospace", fontSize: 11, fontWeight: 700, background: "rgba(255,255,255,0.06)", color: "#94a3b8", border: "1px solid rgba(255,255,255,0.1)", padding: "2px 8px", borderRadius: 6 }}><OrderReference order={o} /></span>
+            <div id={`organiser-order-${o.id}`} data-tone={orderTone} className={`oo-order${isMultipleGbOrder(o) ? " gb-multiple-order-row" : ""}${selectedOrderIds.has(o.id) ? " is-selected" : ""}${isOpen || isEditing ? " is-open" : ""}`}>
+              {/* ── Summary row: click anywhere to open the order ── */}
+              <div className="oo-row" onClick={() => toggleOrderOpen(o.id)}>
+                <input
+                  type="checkbox"
+                  className="oo-check"
+                  aria-label={`Select order ${orderReference(o)}`}
+                  checked={selectedOrderIds.has(o.id)}
+                  onChange={e => {
+                    setSelectedOrderIds(prev => {
+                      const next = new Set(prev);
+                      if (e.target.checked) next.add(o.id); else next.delete(o.id);
+                      return next;
+                    });
+                  }}
+                  onClick={ev => ev.stopPropagation()}
+                />
+                <div className="oo-ref">
+                  <strong><OrderReference order={o} /></strong>
+                  <time dateTime={o.createdAt}>{date}</time>
+                </div>
+                <div className="oo-customer">
+                  <span className="oo-avatar" aria-hidden="true">{(o.telegramUsername.replace(/^@/, "")[0] ?? "?").toUpperCase()}</span>
+                  <div className="oo-customer-text">
+                    <b title={`@${o.telegramUsername.replace(/^@/, "")}`}>@{o.telegramUsername.replace(/^@/, "")}</b>
+                    <span className="oo-meta">
+                      {[o.shippingCountry ? resolveCountry(o.shippingCountry) : null, `${itemCount} item${itemCount === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}
+                    </span>
+                  </div>
+                </div>
+                {/* Payment: one status, with anything still owed spelled out underneath */}
+                <div className="oo-cell oo-cell--payment">
+                  <span className="oo-cell-label">Payment</span>
+                  <span className={`oo-pill oo-pill--${payment.tone}${payment.hollow ? " oo-pill--hollow" : ""}`} title="Payment status">{payment.label}</span>
+                  {owesBalance && (
+                    <span className="oo-cell-note oo-cell-note--warn" title="Outstanding balance — customer owes this amount on top of any prior payment">
+                      Owes {gb.currency} {o.amountDue.toFixed(2)}{o.balancePaymentStatus === "pending_confirmation" ? " · payment sent" : ""}
+                    </span>
+                  )}
+                  {!owesBalance && o.balancePaymentStatus === "confirmed" && <span className="oo-cell-note oo-cell-note--good" title="Outstanding balance verified / confirmed">Balance paid</span>}
+                  {explorerLink && (
+                    <a href={explorerLink.url} target="_blank" rel="noopener noreferrer" className="oo-cell-link"
+                      title={`Open the ${explorerLink.label.toLowerCase()} transaction on ${explorerLink.site}`} onClick={ev => ev.stopPropagation()}>
+                      {explorerLink.site} ↗
+                    </a>
+                  )}
+                </div>
+                {/* Order progress, with its supplier batch */}
+                <div className="oo-cell oo-cell--status">
+                  <span className="oo-cell-label">Order</span>
+                  <span className={`oo-pill oo-pill--${fulfilmentTone}`} title="Order status">{o.status}</span>
                   <OrderBatchBadge model={supplierBatches} orderId={o.id} />
-                  <ManagedTelegramUsername scope="organiser" id={gb.id} username={o.telegramUsername} />
-                  <GbMultipleOrderBadge order={o} />
-                  <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 8px", borderRadius: 20, background: "rgba(255,255,255,0.07)", color: "#94a3b8" }}>{o.status}</span>
-                  {o.orderType === "test" && <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, background: "rgba(249,115,22,0.15)", color: "#F97316", border: "1px solid rgba(249,115,22,0.3)" }}>🧪 TEST</span>}
-                  {o.paymentMethod && <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 20, color: "#fff", background: pmColor(o.paymentMethod) }}>{pmLabel(o.paymentMethod)}</span>}
-                  {o.amountDue > 0 && o.balancePaymentStatus !== "confirmed" && o.balancePaymentStatus !== "waived" && (
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        padding: "2px 8px",
-                        borderRadius: 20,
-                        background: "rgba(180,83,9,0.12)",
-                        color: "#B45309",
-                        border: "1px solid rgba(180,83,9,0.3)",
-                      }}
-                      title="Outstanding balance — customer owes this amount on top of any prior payment"
-                    >
-                      Owes {gb.currency} {o.amountDue.toFixed(2)}
-                    </span>
-                  )}
-                  {o.amountDue > 0 && o.balancePaymentStatus !== "confirmed" && o.balancePaymentStatus !== "waived" &&
-                    !["Cancelled", "Refunded", "Draft"].includes(o.status) && (
-                    <MarkOrdersPaid groupBuyId={gb.id} orderIds={[o.id]} allowed={gb.organiserCanEditPaymentStatus}
-                      balance={{ amount: o.amountDue, currency: gb.currency }}
-                      onSaved={async () => { closeEdit(o.id); await loadOrders(); }} />
-                  )}
-                  {o.balancePaymentStatus === "confirmed" && (
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        padding: "2px 8px",
-                        borderRadius: 20,
-                        background: "rgba(16,185,129,0.15)",
-                        color: "#10B981",
-                        border: "1px solid rgba(16,185,129,0.35)",
-                      }}
-                      title="Outstanding balance verified / confirmed"
-                    >
-                      Balance paid ✓
-                    </span>
-                  )}
-                  {o.amountDue > 0 && o.balancePaymentStatus === "pending_confirmation" && (
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        padding: "2px 8px",
-                        borderRadius: 20,
-                        background: "rgba(245,158,11,0.15)",
-                        color: "#F59E0B",
-                        border: "1px solid rgba(245,158,11,0.35)",
-                      }}
-                      title={`Balance payment submitted${o.balanceTxHash ? ` (${o.balanceTxHash.startsWith("anonpay:") ? "AnonPay" : o.balanceTxHash.startsWith("fiat:") ? o.balanceTxHash.slice(5) : "crypto TX"})` : ""} — awaiting confirmation`}
-                    >
-                      Balance pending…
-                    </span>
-                  )}
-                  {o.hasBalanceScreenshot && (
+                </div>
+                <div className="oo-total">
+                  <strong>{gb.currency} {getCreditAdjustedTotal(o.grandTotal, o.creditsApplied).toFixed(2)}</strong>
+                  <span>{o.paymentMethod ? pmLabel(o.paymentMethod) : "No method yet"}</span>
+                </div>
+                <div className="oo-tools" onClick={ev => ev.stopPropagation()}>
+                  {(gb.organiserOrderEditEnabled || gb.organiserCanEditPaymentStatus) ? (
                     <button
                       type="button"
-                      onClick={async () => {
-                        try {
-                          const r = await fetch(`/api/organiser/group-buys/${gb.id}/orders/${o.id}/balance-screenshot`, { credentials: "include" });
-                          const d = await r.json();
-                          if (d.balanceScreenshot) setBalanceProofUrl(d.balanceScreenshot);
-                        } catch {}
-                      }}
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        padding: "2px 8px",
-                        borderRadius: 20,
-                        background: "rgba(5,150,105,0.12)",
-                        color: "#059669",
-                        border: "1px solid rgba(5,150,105,0.3)",
-                        cursor: "pointer",
-                      }}
-                      title="Customer uploaded a payment screenshot for their outstanding balance"
+                      className="oo-icon-btn"
+                      onClick={() => isEditing ? closeEdit(o.id) : openEdit(o)}
+                      title={isEditing ? "Cancel edit" : "Edit order"}
+                      aria-label={isEditing ? "Cancel edit" : `Edit order ${orderReference(o)}`}
                     >
-                      Balance proof ✓
+                      {isEditing ? <X className="w-4 h-4" style={{ color: "#DC2626" }} /> : <Pencil className="w-4 h-4" />}
+                    </button>
+                  ) : (
+                    <button type="button" disabled className="oo-icon-btn" title="Order editing is not enabled for this GB — contact admin" aria-label="Order editing is not enabled">
+                      <Pencil className="w-4 h-4" />
                     </button>
                   )}
-                  {o.testPaymentTxHash && <span className="font-mono text-[10px] select-all" style={{ color: "var(--t-muted)" }} title={`Test TX: ${o.testPaymentTxHash}`}>test:{o.testPaymentTxHash.length > 10 ? o.testPaymentTxHash.slice(0, 10) + "…" : o.testPaymentTxHash}</span>}
-                  {o.paymentTxHash && <span className="font-mono text-[10px] select-all" style={{ color: "var(--t-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 130 }} title={o.paymentTxHash}>{o.testPaymentTxHash ? "rem:" : ""}{o.paymentTxHash.length > 10 ? o.paymentTxHash.slice(0, 10) + "…" : o.paymentTxHash}</span>}
+                  <button
+                    type="button"
+                    className="oo-icon-btn"
+                    aria-expanded={isOpen}
+                    aria-controls={`organiser-order-detail-${o.id}`}
+                    aria-label={isOpen ? `Hide details for order ${orderReference(o)}` : `Show details for order ${orderReference(o)}`}
+                    onClick={() => toggleOrderOpen(o.id)}
+                  >
+                    <ChevronDown className="w-4 h-4 oo-chevron" />
+                  </button>
                 </div>
-                {/* Row 2: username large + country + qty + amount + edit */}
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "6px 14px 8px", gap: 10 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                    <span style={{ fontSize: 13, fontWeight: 700, color: "var(--t-blue-deep)", letterSpacing: "-0.3px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>@{o.telegramUsername.replace(/^@/, "")}</span>
-                    {o.shippingCountry && (
-                      <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 7px", borderRadius: 20, background: "rgba(255,255,255,0.07)", color: "#94a3b8", whiteSpace: "nowrap", flexShrink: 0, border: "1px solid rgba(255,255,255,0.08)" }}>
-                        {resolveCountry(o.shippingCountry)}
-                      </span>
-                    )}
-                    {o.lineItems.length > 0 && (
-                      <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 20, background: "rgba(45,107,204,0.18)", color: "#60a5fa", whiteSpace: "nowrap", flexShrink: 0 }}>
-                        {o.lineItems.reduce((s, li) => s + li.quantity, 0)}×
-                      </span>
-                    )}
+                {(isMultipleGbOrder(o) || o.tip > 0 || o.orderType === "test") && (
+                  <div className="oo-tags">
+                    <GbMultipleOrderBadge order={o} />
+                    {o.orderType === "test" && <span className="oo-tag oo-tag--warn">Test order</span>}
+                    {o.tip > 0 && <span className="oo-tag oo-tag--good" title="The customer added a tip to this order">Tip {gb.currency} {o.tip.toFixed(2)}</span>}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
-                    <div style={{ textAlign: "right" }}>
-                      <p style={{ margin: 0, fontSize: 18, fontWeight: 800, color: "var(--t-text)", fontVariantNumeric: "tabular-nums", letterSpacing: "-0.3px" }}>{gb.currency} {getCreditAdjustedTotal(o.grandTotal, o.creditsApplied).toFixed(2)}</p>
-                      {(o.adminFee ?? 0) > 0 && (
-                        <p style={{ margin: "1px 0 0", fontSize: 9, fontWeight: 600, color: "#A78BFA", letterSpacing: "0.02em" }}>
-                          incl. {gb.currency}{(o.adminFee!).toFixed(2)} {o.adminFeeLabel ?? "admin fee"}
-                        </p>
-                      )}
-                      <span style={{ fontSize: 10, fontWeight: 700, color: isPaid ? "#059669" : isTestPaid ? "#F97316" : "#94A3B8" }}>
-                        {isPaid ? "Paid ✓" : isTestPaid ? `Test ✓ · Rem: ${gb.currency}${(o.grandTotal - (o.paymentTestAmount ?? 0)).toFixed(2)}` : o.paymentStatus.replace(/_/g, " ")}
-                      </span>
-                      <CreditPaymentPill creditsApplied={o.creditsApplied} grandTotal={o.grandTotal} currency={gb.currency} />
-                    </div>
-                    {(gb.organiserOrderEditEnabled || gb.organiserCanEditPaymentStatus) ? (
-                      <button
-                        onClick={() => isEditing ? closeEdit(o.id) : openEdit(o)}
-                        style={{ width: 32, height: 32, borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", background: isEditing ? "rgba(220,38,38,0.07)" : "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)", cursor: "pointer", flexShrink: 0 }}
-                        title={isEditing ? "Cancel edit" : "Edit order"}
-                      >
-                        {isEditing ? <X className="w-3.5 h-3.5" style={{ color: "#DC2626" }} /> : <Pencil className="w-3.5 h-3.5" style={{ color: "var(--t-muted)" }} />}
-                      </button>
-                    ) : (
-                      <button
-                        disabled
-                        style={{ width: 32, height: 32, borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)", cursor: "not-allowed", flexShrink: 0, opacity: 0.4 }}
-                        title="Order editing is not enabled for this GB — contact admin"
-                      >
-                        <Pencil className="w-3.5 h-3.5" style={{ color: "var(--t-muted)" }} />
-                      </button>
-                    )}
-                  </div>
-                </div>
+                )}
               </div>
 
-              {/* ── Split panel body (hidden when editing) ── */}
-              {!isEditing && (
-                <div className="flex flex-col sm:flex-row">
-                  {/* Left: payment proof — below items on mobile, left sidebar on desktop */}
-                  <div className="sm:w-48 w-full sm:border-r border-t sm:border-t-0 order-2 sm:order-1" style={{ borderColor: "rgba(255,255,255,0.06)", padding: 14, display: "flex", flexDirection: "column", gap: 8, flexShrink: 0 }}>
-                    <p style={{ fontSize: 9, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.1em", color: "#059669", margin: 0 }}>Payment Proof</p>
-                    {(() => {
-                      const sc = orderScreenshots[o.id];
-                      if (sc === "loading") return <span style={{ fontSize: 10, color: "#475569" }}>Loading…</span>;
-                      if (typeof sc === "string") return (
-                        <ImageLightbox
-                          src={sc}
-                          alt="Payment screenshot"
-                          wrapperClassName="rounded-xl overflow-hidden border group relative cursor-zoom-in"
-                          wrapperStyle={{ borderColor: "rgba(251,191,36,0.35)" }}
-                          thumbnailClassName="w-full h-auto block"
-                          thumbnailStyle={{ maxHeight: 170, objectFit: "cover" as const }}
-                        />
-                      );
-                      if (sc === null) return <span style={{ fontSize: 10, color: "#475569" }}>No screenshot</span>;
-                      if (o.hasPaymentScreenshot) return (
-                        <button
-                          onClick={() => {
-                            setOrderScreenshots(prev => ({ ...prev, [o.id]: "loading" }));
-                            fetch(`/api/organiser/group-buys/${gb.id}/orders/${o.id}/screenshot`, { credentials: "include" })
-                              .then(r => r.json())
-                              .then(d => setOrderScreenshots(prev => ({ ...prev, [o.id]: d.paymentScreenshot ?? null })))
-                              .catch(() => setOrderScreenshots(prev => ({ ...prev, [o.id]: null })));
-                          }}
-                          style={{ fontSize: 10, padding: "4px 10px", borderRadius: 8, background: "rgba(5,150,105,0.12)", color: "#059669", border: "1px solid rgba(5,150,105,0.25)", cursor: "pointer", fontWeight: 600 }}
-                        >View proof</button>
-                      );
-                      return <span style={{ fontSize: 10, color: "#475569" }}>No screenshot</span>;
-                    })()}
-                    {o.testPaymentTxHash && (
-                      <p className="text-[10px]" style={{ color: "var(--t-muted)" }}>
-                        Test payment{o.paymentTestAmount != null ? ` · ${gb.currency}${o.paymentTestAmount.toFixed(2)}` : ""}
-                        {o.paymentTxHash ? ` · Remaining payment · ${gb.currency}${(o.grandTotal - (o.paymentTestAmount ?? 0)).toFixed(2)}` : ""}
-                      </p>
-                    )}
-                    <OrderTransactionEvidence groupBuyId={gb.id} orderId={o.id} order={o} />
-                    {o.inpostQrCode && (
-                      <div>
-                        <p style={{ fontSize: 9, fontWeight: 700, color: "var(--t-muted)", margin: "0 0 4px" }}>Delivery QR</p>
-                        {(o.inpostQrCode.startsWith("data:") && !o.inpostQrCode.startsWith("data:image/")) ? (
-                          <div className="flex gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => { const s=o.inpostQrCode!,ci=s.indexOf(","),b64=ci!==-1?s.slice(ci+1):s,raw=atob(b64),buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);const url=URL.createObjectURL(new Blob([buf],{type:"application/pdf"}));window.open(url,"_blank");setTimeout(()=>URL.revokeObjectURL(url),60000); }}
-                              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[10px] font-semibold"
-                              style={{ borderColor: "rgba(99,102,241,0.35)", background: "rgba(99,102,241,0.05)", color: "#6366F1" }}
-                            >📄 Open</button>
-                            <button
-                              type="button"
-                              onClick={() => { const s=o.inpostQrCode!,ci=s.indexOf(","),b64=ci!==-1?s.slice(ci+1):s,raw=atob(b64),buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);const url=URL.createObjectURL(new Blob([buf],{type:"application/pdf"}));const a=document.createElement("a");a.href=url;a.download=`qr-${o.code}-inpost.pdf`;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000); }}
-                              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[10px] font-semibold"
-                              style={{ borderColor: "rgba(99,102,241,0.35)", background: "rgba(99,102,241,0.05)", color: "#6366F1" }}
-                            >↓ Save</button>
-                          </div>
-                        ) : (
-                          <ImageLightbox src={o.inpostQrCode} alt="Delivery QR Code" wrapperClassName="inline-block rounded-xl overflow-hidden border group relative cursor-zoom-in" wrapperStyle={{ borderColor: "rgba(99,102,241,0.35)", maxWidth: 100 }} thumbnailClassName="w-full h-auto block" thumbnailStyle={{ maxHeight: 80, objectFit: "contain" as const }} />
+              {/* ── Detail: items on the left; customer, payment and delivery on the right ── */}
+              {isOpen && !isEditing && (
+                <div className="oo-detail" id={`organiser-order-detail-${o.id}`}>
+                  <div className="oo-col">
+                    <section className="oo-section oo-section--items" aria-label="Items">
+                      <h3 className="oo-section-title">
+                        <span>Order items <small style={{ marginLeft: 6 }}>{itemCount} item{itemCount === 1 ? "" : "s"}</small></span>
+                        {(gb.organiserOrderEditEnabled || gb.organiserCanEditPaymentStatus) && (
+                          <button type="button" className="oo-btn oo-btn--small" onClick={() => openEdit(o)} title="Edit this order">
+                            <Pencil className="w-3.5 h-3.5" /> Edit order
+                          </button>
                         )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Right: order details + items — first on mobile, right on desktop */}
-                  <div className="order-1 sm:order-2" style={{ flex: 1, padding: 14, display: "flex", flexDirection: "column", gap: 9, minWidth: 0 }}>
-                    {/* Date · country (username already shown in header) */}
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <span style={{ fontSize: 10, color: "var(--t-subtle)" }}>{date}</span>
-                      {o.shippingCountry && (
-                        <span style={{ marginLeft: "auto", fontSize: 10, color: "var(--t-muted)", background: "rgba(255,255,255,0.05)", padding: "2px 8px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.07)", flexShrink: 0 }}>🌍 {o.shippingCountry}</span>
-                      )}
-                    </div>
-                    {/* Tracking */}
-                    {o.trackingNumber && (
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--t-blue)" }}>
-                        <Truck className="w-3 h-3" /><span style={{ fontFamily: "monospace", fontWeight: 700 }}>{o.trackingNumber}</span>
-                      </div>
-                    )}
-                    {/* Notes */}
-                    {o.adminNotes && <p style={{ fontSize: 11, fontStyle: "italic", whiteSpace: "pre-wrap", color: "var(--t-subtle)", margin: 0 }}>📝 {o.adminNotes}</p>}
-                    {!["confirmed", "refunded"].includes(o.paymentStatus) && !["Cancelled", "Draft"].includes(o.status) && (
-                      <MarkOrdersPaid key={o.id} groupBuyId={gb.id} orderIds={[o.id]} allowed={gb.organiserCanEditPaymentStatus} onSaved={loadOrders} />
-                    )}
-                    {o.notes && <p style={{ fontSize: 11, color: "var(--t-muted)", margin: 0 }}>💬 {o.notes}</p>}
-                    {/* Lab test */}
-                    {o.testingContribution != null && o.testingContribution > 0 && (
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 8px", borderRadius: 20, fontSize: 10, fontWeight: 600, background: "rgba(126,34,206,0.1)", color: "#7E22CE", border: "1px solid rgba(126,34,206,0.2)", width: "fit-content" }}>🧪 Lab test: {gb.currency}{o.testingContribution.toFixed(2)}</span>
-                    )}
-                    {/* Shipping address */}
-                    {(o.shippingName || o.shippingAddress) && (
-                      <div style={{ borderRadius: 8, padding: "7px 10px", background: "rgba(27,58,122,0.04)", border: "1px solid rgba(27,58,122,0.12)" }}>
-                        <p style={{ fontSize: 9, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "var(--t-blue)", margin: "0 0 3px" }}>📦 Delivery Address</p>
-                        {o.shippingName && <p style={{ fontSize: 11, fontWeight: 600, color: "var(--t-text)", margin: 0 }}>{o.shippingName}</p>}
-                        {o.shippingAddress && <p style={{ fontSize: 11, color: "var(--t-muted)", whiteSpace: "pre-line", margin: 0 }}>{o.shippingAddress}</p>}
-                      </div>
-                    )}
-                    {/* Items — always visible */}
-                    <div>
-                      <p style={{ fontSize: 9, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "#059669", margin: "0 0 6px" }}>Items</p>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                      </h3>
+                      <div className="oo-lines">
                         {o.lineItems.map((li, i) => (
-                          <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "6px 9px", borderRadius: 8, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.06)", opacity: li.isOos ? 0.55 : 1 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                              <span style={{ fontSize: 10, fontWeight: 700, color: "#059669", background: "rgba(5,150,105,0.12)", borderRadius: 4, padding: "1px 6px", flexShrink: 0, textDecoration: li.isOos ? "line-through" : "none" }}>{li.quantity}×</span>
-                              <span style={{ fontSize: 11, color: "var(--t-text)", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textDecoration: li.isOos ? "line-through" : "none" }}>{li.productName}</span>
-                              {li.isOos && <span style={{ fontSize: 8, fontWeight: 700, padding: "1px 5px", borderRadius: 10, background: "rgba(220,38,38,0.1)", color: "#DC2626", flexShrink: 0 }}>OOS</span>}
+                          <div key={i} className={`oo-line${li.isOos ? " is-oos" : ""}`}>
+                            <span className="oo-qty">{li.quantity}×</span>
+                            <span className="oo-line-name">
+                              <span className="oo-line-title">{li.productName}</span>
+                              <small className="oo-line-unit">{gb.currency} {li.unitPrice.toFixed(2)} each</small>
+                              {li.isOos && <span className="oo-pill oo-pill--danger oo-pill--plain" style={{ marginLeft: 6 }}>Out of stock</span>}
                               {productLabTestsMap[li.productName] === true && (
                                 <button
                                   type="button"
-                                  onClick={(e) => { e.stopPropagation(); setLabTestsProduct({ productName: li.productName, batchPrefixes: productPrefixesRef.current[li.productName] ?? [] }); }}
-                                  style={{ display: "inline-flex", alignItems: "center", gap: 3, padding: "1px 6px", borderRadius: 10, fontSize: 9, fontWeight: 700, color: "var(--t-blue)", background: "color-mix(in srgb, var(--t-blue) 10%, transparent)", border: "1px solid color-mix(in srgb, var(--t-blue) 25%, transparent)", flexShrink: 0 }}
+                                  onClick={() => setLabTestsProduct({ productName: li.productName, batchPrefixes: productPrefixesRef.current[li.productName] ?? [] })}
+                                  className="oo-pill oo-pill--info oo-pill--plain"
+                                  style={{ marginLeft: 6, border: 0, cursor: "pointer" }}
                                 >
-                                  <TestTube className="w-2.5 h-2.5" /> Lab
+                                  <TestTube className="w-3 h-3" /> Lab
                                 </button>
                               )}
-                            </div>
-                            <span style={{ fontSize: 11, fontWeight: 700, color: "var(--t-text)", fontVariantNumeric: "tabular-nums", flexShrink: 0, textDecoration: li.isOos ? "line-through" : "none" }}>{gb.currency} {li.lineTotal.toFixed(2)}</span>
+                            </span>
+                            <span className="oo-line-total">{gb.currency} {li.lineTotal.toFixed(2)}</span>
                           </div>
                         ))}
-                        {o.deliveryPrice > 0 && (
-                          <div style={{ display: "flex", justifyContent: "space-between", padding: "5px 9px 0", borderTop: "1px solid rgba(255,255,255,0.06)", marginTop: 2 }}>
-                            <span style={{ fontSize: 10, color: "var(--t-subtle)" }}>Shipping</span>
-                            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--t-muted)", fontVariantNumeric: "tabular-nums" }}>{gb.currency} {o.deliveryPrice.toFixed(2)}</span>
-                          </div>
-                        )}
+                        {o.lineItems.length === 0 && <p className="oo-meta" style={{ margin: 0, padding: "8px 0" }}>No items on this order.</p>}
+                      </div>
+                      {/* Order breakdown */}
+                      <div className="oo-sums">
+                        {o.deliveryPrice > 0 && <div className="oo-sum"><span>Shipping</span><span>{gb.currency} {o.deliveryPrice.toFixed(2)}</span></div>}
                         {o.tip > 0 && (
-                          <div style={{ display: "flex", justifyContent: "space-between", padding: "5px 9px 0", marginTop: 2 }}>
-                            <span style={{ fontSize: 10, color: "var(--t-subtle)" }}>Tip</span>
-                            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--t-muted)", fontVariantNumeric: "tabular-nums" }}>
-                              {gb.currency} {o.tip.toFixed(2)}
+                          <div className="oo-sum oo-sum--tip"><span>Tip from customer</span><span>{gb.currency} {o.tip.toFixed(2)}</span></div>
+                        )}
+                        {o.testingContribution != null && o.testingContribution > 0 && (
+                          <div className="oo-sum"><span>Lab test contribution</span><span>{gb.currency} {o.testingContribution.toFixed(2)}</span></div>
+                        )}
+                        {(o.adminFee ?? 0) > 0 && (
+                          <div className="oo-sum"><span>{o.adminFeeLabel ?? "Admin fee"} (included)</span><span>{gb.currency} {o.adminFee!.toFixed(2)}</span></div>
+                        )}
+                        <div className="oo-sum oo-sum--total"><span>Total</span><span>{gb.currency} {o.grandTotal.toFixed(2)}</span></div>
+                        {hasAppliedCredit(o.creditsApplied) && (
+                          <div className="oo-sum"><span>After store credit</span>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              <CreditPaymentPill creditsApplied={o.creditsApplied} grandTotal={o.grandTotal} currency={gb.currency} />
+                              {gb.currency} {getCreditAdjustedTotal(o.grandTotal, o.creditsApplied).toFixed(2)}
                             </span>
                           </div>
                         )}
-                        <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 9px 0", marginTop: 2 }}>
-                          <span style={{ fontSize: 11, fontWeight: 700, color: "var(--t-text)" }}>Total</span>
-                          <span style={{ fontSize: 13, fontWeight: 700, color: "#059669", fontVariantNumeric: "tabular-nums" }}>{gb.currency} {o.grandTotal.toFixed(2)}</span>
+                        {owesBalance && <div className="oo-sum oo-sum--due"><span>Outstanding balance</span><span>{gb.currency} {o.amountDue.toFixed(2)}</span></div>}
+                      </div>
+                      {/* End order breakdown */}
+                    </section>
+
+                    {siblingOrders.length > 0 && (
+                      <section className="oo-section oo-section--siblings" aria-label="Other orders from this customer">
+                        <h3 className="oo-section-title">
+                          <span>Other orders from @{o.telegramUsername.replace(/^@/, "")} <small style={{ marginLeft: 6 }}>{siblingOrders.length} more in this group buy</small></span>
+                        </h3>
+                        {siblingOrders.some(x => x.additionOfOrderId !== o.id) && (
+                          <p className="oo-meta" style={{ margin: 0 }}>
+                            Combine an order to bring it under order #{orderReference(o)}. You will see exactly what happens before anything changes.
+                          </p>
+                        )}
+                        {siblingOrders.map(sibling => {
+                          const siblingPaid = sibling.paymentStatus === "confirmed";
+                          const siblingOwes = sibling.amountDue > 0 && sibling.balancePaymentStatus !== "confirmed" && sibling.balancePaymentStatus !== "waived";
+                          return (
+                            <div key={sibling.id} className="oo-sibling">
+                              <div className="oo-sibling-head">
+                                <div className="oo-ref">
+                                  <strong><OrderReference order={sibling} /></strong>
+                                  <time dateTime={sibling.createdAt}>
+                                    {new Date(sibling.createdAt).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}
+                                  </time>
+                                </div>
+                                <div className="oo-pills">
+                                  <span className={`oo-pill oo-pill--${siblingPaid ? "success" : "danger"}`}>{siblingPaid ? "Paid" : sibling.paymentStatus.replace(/_/g, " ")}</span>
+                                  <span className="oo-pill oo-pill--neutral">{sibling.status}</span>
+                                  {siblingOwes && <span className="oo-pill oo-pill--warning">Owes {gb.currency} {sibling.amountDue.toFixed(2)}</span>}
+                                  <OrderBatchBadge model={supplierBatches} orderId={sibling.id} />
+                                </div>
+                                <strong className="oo-sibling-total">{gb.currency} {getCreditAdjustedTotal(sibling.grandTotal, sibling.creditsApplied).toFixed(2)}</strong>
+                              </div>
+                              <div className="oo-lines">
+                                {sibling.lineItems.map((li, i) => (
+                                  <div key={i} className={`oo-line${li.isOos ? " is-oos" : ""}`}>
+                                    <span className="oo-qty">{li.quantity}×</span>
+                                    <span className="oo-line-name"><span className="oo-line-title">{li.productName}</span></span>
+                                    <span className="oo-line-total">{gb.currency} {li.lineTotal.toFixed(2)}</span>
+                                  </div>
+                                ))}
+                              </div>
+                              {combine?.keptId === o.id && combine.otherId === sibling.id && (
+                                <div className="oo-combine" role="group" aria-label={`Combine order ${orderReference(sibling)} into ${orderReference(o)}`}>
+                                  {combine.loading && !combine.plan && <p className="oo-meta" style={{ margin: 0 }}>Checking what can be combined…</p>}
+                                  {combine.error && <p role="alert" className="oo-combine-error">{combine.error}</p>}
+                                  {combine.plan && (
+                                    <>
+                                      <p className="oo-combine-title">
+                                        {combine.plan.mode === "merge"
+                                          ? `Merge #${orderReference(sibling)} into #${orderReference(o)}`
+                                          : `Link #${orderReference(sibling)} to #${orderReference(o)} as an add-on`}
+                                      </p>
+                                      {combine.plan.mode === "merge" ? (
+                                        <ul className="oo-combine-list">
+                                          <li>All items and payment records move to order #{orderReference(o)}.</li>
+                                          <li>
+                                            Totals are added together: {gb.currency} {combine.plan.kept.total.toFixed(2)} + {gb.currency} {combine.plan.other.total.toFixed(2)} = <strong>{gb.currency} {(combine.plan.kept.total + combine.plan.other.total).toFixed(2)}</strong>. Nothing is recalculated or refunded.
+                                          </li>
+                                          <li>Order #{orderReference(sibling)} is retired and cannot be restored.</li>
+                                        </ul>
+                                      ) : (
+                                        <>
+                                          <ul className="oo-combine-list">
+                                            <li>Order #{orderReference(sibling)} will show under #{orderReference(o)} as an add-on and stop being flagged as a separate order.</li>
+                                            <li>Items, payments and supplier batches stay exactly as they are.</li>
+                                          </ul>
+                                          <p className="oo-meta" style={{ margin: 0 }}>A full merge is not possible because:</p>
+                                          <ul className="oo-combine-list oo-combine-list--why">
+                                            {combine.plan.reasons.map(reason => <li key={reason}>{reason}</li>)}
+                                          </ul>
+                                        </>
+                                      )}
+                                      <div className="oo-combine-warning" role="alert">
+                                        <AlertCircle className="w-4 h-4" aria-hidden="true" />
+                                        <div>
+                                          <strong>{combine.plan.mode === "merge" ? "This cannot be undone." : "Check this is the same customer's order."}</strong>
+                                          <p>
+                                            {combine.plan.mode === "merge"
+                                              ? `Order #${orderReference(sibling)} will be retired permanently and its items and payments will become part of #${orderReference(o)}. Make sure both orders belong to the same person and should ship together.`
+                                              : `Order #${orderReference(sibling)} will be shown as an add-on of #${orderReference(o)}. There is no button to unlink it afterwards.`}
+                                          </p>
+                                        </div>
+                                      </div>
+                                      <label className="oo-combine-ack">
+                                        <input type="checkbox" checked={combine.acknowledged === true}
+                                          onChange={event => setCombine({ ...combine, acknowledged: event.target.checked })} />
+                                        <span>I have checked both orders and want to {combine.plan.mode === "merge" ? "merge" : "link"} them.</span>
+                                      </label>
+                                      <div className="oo-sibling-actions">
+                                        <button type="button" className="oo-btn oo-btn--quiet" disabled={combine.loading} onClick={() => setCombine(null)}>Cancel</button>
+                                        <button type="button" className="oo-btn oo-btn--primary" disabled={combine.loading || combine.acknowledged !== true} onClick={() => confirmCombine()}>
+                                          {combine.loading ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+                                          {combine.plan.mode === "merge" ? "Merge orders" : "Link as add-on"}
+                                        </button>
+                                      </div>
+                                    </>
+                                  )}
+                                  {!combine.plan && !combine.loading && (
+                                    <div className="oo-sibling-actions">
+                                      <button type="button" className="oo-btn oo-btn--quiet" onClick={() => setCombine(null)}>Close</button>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              <div className="oo-sibling-actions">
+                                {sibling.additionOfOrderId === o.id
+                                  ? <span className="oo-pill oo-pill--info oo-pill--plain">Linked add-on of this order</span>
+                                  : gb.organiserOrderEditEnabled && !(combine?.keptId === o.id && combine.otherId === sibling.id) && (
+                                    <button type="button" className="oo-btn oo-btn--small oo-btn--active" onClick={() => previewCombine(o.id, sibling.id)}>
+                                      Combine into #{orderReference(o)}
+                                    </button>
+                                  )}
+                                <button type="button" className="oo-btn oo-btn--small" onClick={() => {
+                                  setOpenOrders(prev => new Set(prev).add(sibling.id));
+                                  window.requestAnimationFrame(() => document.getElementById(`organiser-order-${sibling.id}`)?.scrollIntoView({ behavior: "smooth", block: "start" }));
+                                }}>Open this order</button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                        <div className="oo-sums">
+                          <div className="oo-sum oo-sum--total">
+                            <span>All {siblingOrders.length + 1} orders together</span>
+                            <span>{gb.currency} {[o, ...siblingOrders].reduce((sum, x) => sum + getCreditAdjustedTotal(x.grandTotal, x.creditsApplied), 0).toFixed(2)}</span>
+                          </div>
                         </div>
-                      </div>
-                    </div>
-                    {/* Reshipper */}
-                    {o.reshipperUsername && (
-                      <div style={{ padding: "6px 9px", borderRadius: 8, background: "rgba(52,211,153,0.07)", border: "1px solid rgba(52,211,153,0.2)", display: "flex", alignItems: "center", gap: 6 }}>
-                        <span style={{ fontSize: 9, color: "#059669", fontWeight: 600 }}>↻ Reshipper</span>
-                        <span style={{ fontSize: 10, color: "var(--t-muted)" }}>@{o.reshipperUsername}</span>
-                      </div>
+                      </section>
                     )}
+
+                    <section className="oo-section oo-section--customer" aria-label="Customer and delivery">
+                      <h3 className="oo-section-title">Customer &amp; delivery</h3>
+                      <dl className="oo-kv">
+                        <div><dt>Account</dt><dd>@{o.telegramUsername.replace(/^@/, "")}</dd></div>
+                        <div><dt>Telegram</dt><dd><ManagedTelegramUsername scope="organiser" id={gb.id} username={o.telegramUsername} /></dd></div>
+                        {o.shippingCountry && <div><dt>Country</dt><dd>{resolveCountry(o.shippingCountry)}</dd></div>}
+                        {(o.shippingName || o.shippingAddress) && (
+                          <div><dt>Ship to</dt><dd>
+                            {o.shippingName && <strong style={{ display: "block", fontWeight: 600 }}>{o.shippingName}</strong>}
+                            {o.shippingAddress && <span style={{ whiteSpace: "pre-line" }}>{o.shippingAddress}</span>}
+                          </dd></div>
+                        )}
+                        {o.reshipperUsername && <div><dt>Reshipper</dt><dd>@{o.reshipperUsername}</dd></div>}
+                        {o.trackingNumber && (
+                          <div><dt>Tracking</dt><dd className="oo-mono" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <Truck className="w-3.5 h-3.5" style={{ color: "var(--t-blue)", flexShrink: 0 }} />{o.trackingNumber}
+                          </dd></div>
+                        )}
+                      </dl>
+                      {qrPending && <p className="oo-meta" style={{ margin: 0 }}>Loading delivery QR…</p>}
+                      {o.inpostQrCode && (
+                        <div>
+                          <p className="oo-filter-label" style={{ margin: "0 0 6px" }}>Delivery QR</p>
+                          {(o.inpostQrCode.startsWith("data:") && !o.inpostQrCode.startsWith("data:image/")) ? (
+                            <div className="oo-chips">
+                              <button
+                                type="button"
+                                className="oo-btn"
+                                onClick={() => { const s=o.inpostQrCode!,ci=s.indexOf(","),b64=ci!==-1?s.slice(ci+1):s,raw=atob(b64),buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);const url=URL.createObjectURL(new Blob([buf],{type:"application/pdf"}));window.open(url,"_blank");setTimeout(()=>URL.revokeObjectURL(url),60000); }}
+                              >Open PDF</button>
+                              <button
+                                type="button"
+                                className="oo-btn"
+                                onClick={() => { const s=o.inpostQrCode!,ci=s.indexOf(","),b64=ci!==-1?s.slice(ci+1):s,raw=atob(b64),buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);const url=URL.createObjectURL(new Blob([buf],{type:"application/pdf"}));const a=document.createElement("a");a.href=url;a.download=`qr-${o.code}-inpost.pdf`;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000); }}
+                              >Save PDF</button>
+                            </div>
+                          ) : (
+                            <ImageLightbox src={o.inpostQrCode} alt="Delivery QR Code" wrapperClassName="inline-block rounded-xl overflow-hidden border group relative cursor-zoom-in" wrapperStyle={{ borderColor: "var(--t-border)", maxWidth: 100 }} thumbnailClassName="w-full h-auto block" thumbnailStyle={{ maxHeight: 80, objectFit: "contain" as const }} />
+                          )}
+                        </div>
+                      )}
+                    </section>
+
+                    {(o.adminNotes || o.notes) && (
+                      <section className="oo-section oo-section--notes" aria-label="Notes">
+                        <h3 className="oo-section-title">Notes</h3>
+                        {o.notes && <p className="oo-note"><b>From the customer</b>{o.notes}</p>}
+                        {o.adminNotes && <p className="oo-note"><b>Internal</b>{o.adminNotes}</p>}
+                      </section>
+                    )}
+                  </div>
+
+                  <div className="oo-col">
+                    <section className="oo-section oo-section--payment" aria-label="Payment">
+                      <h3 className="oo-section-title">Payment
+                        <span className={`oo-pill oo-pill--${payment.tone}${payment.hollow ? " oo-pill--hollow" : ""}`}>{payment.label}</span>
+                      </h3>
+                      <dl className="oo-kv">
+                        <div><dt>Method</dt><dd>{o.paymentMethod ? pmLabel(o.paymentMethod) : "Not chosen yet"}</dd></div>
+                        {isTestPaid && <div><dt>Remaining</dt><dd>{gb.currency} {(o.grandTotal - (o.paymentTestAmount ?? 0)).toFixed(2)}</dd></div>}
+                        {o.testPaymentTxHash && (
+                          <div><dt>Test payment</dt><dd>
+                            {o.paymentTestAmount != null ? `${gb.currency} ${o.paymentTestAmount.toFixed(2)}` : "Sent"}
+                            {o.paymentTxHash ? ` · then ${gb.currency} ${(o.grandTotal - (o.paymentTestAmount ?? 0)).toFixed(2)}` : ""}
+                          </dd></div>
+                        )}
+                      </dl>
+                      {!["confirmed", "refunded"].includes(o.paymentStatus) && !["Cancelled", "Draft"].includes(o.status) && (
+                        <MarkOrdersPaid key={o.id} groupBuyId={gb.id} orderIds={[o.id]} allowed={gb.organiserCanEditPaymentStatus} onSaved={loadOrders} />
+                      )}
+                      {owesBalance && (
+                        <div className="oo-callout">
+                          <span>Owes {gb.currency} {o.amountDue.toFixed(2)}{o.balancePaymentStatus === "pending_confirmation" ? " · payment submitted" : ""}</span>
+                          {!["Cancelled", "Refunded", "Draft"].includes(o.status) && (
+                            <MarkOrdersPaid groupBuyId={gb.id} orderIds={[o.id]} allowed={gb.organiserCanEditPaymentStatus}
+                              balance={{ amount: o.amountDue, currency: gb.currency }}
+                              onSaved={async () => { closeEdit(o.id); await loadOrders(); }} />
+                          )}
+                        </div>
+                      )}
+                      {(o.hasPaymentScreenshot || o.hasBalanceScreenshot || typeof orderScreenshots[o.id] === "string") && (
+                        <div className="oo-chips">
+                          {(() => {
+                            const sc = orderScreenshots[o.id];
+                            if (sc === "loading") return <span className="oo-meta">Loading proof…</span>;
+                            if (typeof sc === "string") return (
+                              <ImageLightbox
+                                src={sc}
+                                alt="Payment screenshot"
+                                wrapperClassName="rounded-xl overflow-hidden border group relative cursor-zoom-in"
+                                wrapperStyle={{ borderColor: "var(--t-border)", maxWidth: 220 }}
+                                thumbnailClassName="w-full h-auto block"
+                                thumbnailStyle={{ maxHeight: 170, objectFit: "cover" as const }}
+                              />
+                            );
+                            if (sc === null) return <span className="oo-meta">No payment screenshot</span>;
+                            if (o.hasPaymentScreenshot) return (
+                              <button
+                                type="button"
+                                className="oo-btn"
+                                onClick={() => {
+                                  setOrderScreenshots(prev => ({ ...prev, [o.id]: "loading" }));
+                                  fetch(`/api/organiser/group-buys/${gb.id}/orders/${o.id}/screenshot`, { credentials: "include" })
+                                    .then(r => r.json())
+                                    .then(d => setOrderScreenshots(prev => ({ ...prev, [o.id]: d.paymentScreenshot ?? null })))
+                                    .catch(() => setOrderScreenshots(prev => ({ ...prev, [o.id]: null })));
+                                }}
+                              >View payment proof</button>
+                            );
+                            return null;
+                          })()}
+                          {o.hasBalanceScreenshot && (
+                            <button
+                              type="button"
+                              className="oo-btn"
+                              title="Customer uploaded a payment screenshot for their outstanding balance"
+                              onClick={async () => {
+                                try {
+                                  const r = await fetch(`/api/organiser/group-buys/${gb.id}/orders/${o.id}/balance-screenshot`, { credentials: "include" });
+                                  const d = await r.json();
+                                  if (d.balanceScreenshot) setBalanceProofUrl(d.balanceScreenshot);
+                                } catch {}
+                              }}
+                            >View balance proof</button>
+                          )}
+                        </div>
+                      )}
+                      <h4 className="oo-filter-label" style={{ margin: "4px 0 0" }}>Blockchain details</h4>
+                      <OrderTransactionEvidence groupBuyId={gb.id} orderId={o.id} order={o} showEmpty />
+                    </section>
+
                   </div>
                 </div>
               )}
@@ -9717,17 +9908,126 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
               <AnimatePresence initial={false}>
                 {isEditing && edit && (
                   <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2 }} className="overflow-hidden border-t" style={{ borderColor: "var(--t-border)" }}>
-                    <div className="px-4 py-3 space-y-3" style={{ background: "var(--t-surface2)" }}>
-                      <p className="text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--t-blue-deep)" }}>Edit Order #{orderReference(o)}</p>
-                      <OnwardDeliveryReadonly source={{ kind: "manager", scope: "organiser", gbId: gb.id, orderId: o.id }} />
-                      <OnwardPaymentReadonly source={{ kind: "organiser", gbId: gb.id, orderId: o.id }} />
-                      {o.testPaymentTxHash && (
-                        <p className="text-[10px]" style={{ color: "var(--t-muted)" }}>
-                          Test payment{o.paymentTestAmount != null ? ` · ${gb.currency}${o.paymentTestAmount.toFixed(2)}` : ""}
-                          {o.paymentTxHash ? ` · Remaining payment · ${gb.currency}${(o.grandTotal - (o.paymentTestAmount ?? 0)).toFixed(2)}` : ""}
-                        </p>
+                    <div className="oo-edit">
+                      <div className="oo-edit-head">
+                        <p className="oo-edit-title"><Pencil className="w-4 h-4" /> Editing order #{orderReference(o)}</p>
+                        <span className="oo-meta">@{o.telegramUsername.replace(/^@/, "")} · {gb.currency} {o.grandTotal.toFixed(2)}</span>
+                      </div>
+                      <div className="oo-edit-grid">
+                      <div className="oo-edit-col">
+                      <section className="oo-section oo-edit-items" aria-label="Items">
+                        <h3 className="oo-section-title">Items</h3>
+                      {gb.organiserCanEditQuantities && (
+                        <div>
+                          <label className="block text-[10px] font-bold mb-2 sr-only" style={{ color: "var(--t-muted)" }}>Order Quantities</label>
+                          <div className="rounded-xl overflow-hidden" style={{ border: "1px solid var(--t-border)" }}>
+                            {o.lineItems.map((li) => {
+                              const editLi = edit.lineItems.find(e => e.id === li.id);
+                              const currentQty = editLi?.quantity ?? li.quantity;
+                              const willRemove = currentQty <= 0;
+                              const previewTotal = parseFloat((currentQty * li.unitPrice).toFixed(2));
+                              return (
+                                <div key={li.id} className="oo-edit-line flex items-center gap-3 px-3 py-2" style={{ borderBottom: "1px solid var(--t-border)", background: willRemove ? "rgba(220,38,38,0.04)" : "var(--t-surface)", opacity: willRemove ? 0.7 : 1 }}>
+                                  <div className="flex-1 min-w-0">
+                                    <span className="text-xs font-medium truncate block" style={{ color: "var(--t-text)", textDecoration: willRemove ? "line-through" : "none" }}>{li.productName}</span>
+                                    {willRemove && <span className="text-[10px] font-bold" style={{ color: "#DC2626" }}>Will be removed</span>}
+                                  </div>
+                                  <span className="text-[10px]" style={{ color: "var(--t-muted)" }}>× {li.unitPrice.toFixed(2)}</span>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button type="button" onClick={() => updateLineItemQty(o.id, li.id, Math.max(0, currentQty - 1))} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>−</button>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      step="any"
+                                      value={currentQty}
+                                      onChange={e => {
+                                        const v = parseFloat(e.target.value);
+                                        updateLineItemQty(o.id, li.id, isNaN(v) ? 0 : Math.max(0, v));
+                                      }}
+                                      className="w-14 h-6 px-1 text-center text-xs font-mono rounded"
+                                      style={{ background: "var(--t-surface2)", border: `1px solid ${willRemove ? "rgba(220,38,38,0.4)" : "var(--t-border)"}`, color: "var(--t-text)", outline: "none" }}
+                                    />
+                                    <button type="button" onClick={() => updateLineItemQty(o.id, li.id, currentQty + 1)} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>+</button>
+                                  </div>
+                                  <span className="text-xs font-semibold tabular-nums w-16 text-right shrink-0" style={{ color: willRemove ? "#DC2626" : previewTotal !== li.lineTotal ? "var(--t-blue-deep)" : "var(--t-muted)" }}>{willRemove ? "—" : `${gb.currency} ${previewTotal.toFixed(2)}`}</span>
+                                  <button type="button" onClick={() => updateLineItemQty(o.id, li.id, 0)} className="w-5 h-5 rounded flex items-center justify-center shrink-0" style={{ background: willRemove ? "rgba(220,38,38,0.15)" : "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.2)", color: "#DC2626", cursor: "pointer" }} title="Remove product">✕</button>
+                                </div>
+                              );
+                            })}
+                            {edit.lineItems.filter(li => !li.id && (li.productId || li.customKey)).map((li) => {
+                              const lineKey = (li.customKey ?? li.productId)!;
+                              const product = li.customKey
+                                ? { name: li.productName ?? "Custom item", price: li.unitPrice ?? 0 }
+                                : gbProducts.find(p => p.id === li.productId);
+                              if (!product) return null;
+                              const previewTotal = parseFloat((li.quantity * product.price).toFixed(2));
+                              return (
+                                <div key={lineKey} className="oo-edit-line flex items-center gap-3 px-3 py-2" style={{ borderBottom: "1px solid var(--t-border)", background: "rgba(91,141,239,0.05)" }}>
+                                  <span className="flex-1 text-xs font-medium truncate" style={{ color: "var(--t-blue-deep)" }}>{product.name} <span className="oo-pill oo-pill--info oo-pill--plain" style={{ marginLeft: 4 }}>{li.customKey ? "Custom · new" : "New"}</span></span>
+                                  <span className="text-[10px]" style={{ color: "var(--t-muted)" }}>× {product.price.toFixed(2)}</span>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button type="button" onClick={() => { const next = li.quantity - 1; if (next <= 0) removeNewLineItem(o.id, lineKey); else updateLineItemQty(o.id, lineKey, next); }} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>−</button>
+                                    <input
+                                      type="number"
+                                      min={0.5}
+                                      step="any"
+                                      value={li.quantity}
+                                      onChange={e => {
+                                        const v = parseFloat(e.target.value);
+                                        if (isNaN(v) || v <= 0) removeNewLineItem(o.id, lineKey);
+                                        else updateLineItemQty(o.id, lineKey, v);
+                                      }}
+                                      className="w-14 h-6 px-1 text-center text-xs font-mono rounded"
+                                      style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-text)", outline: "none" }}
+                                    />
+                                    <button type="button" onClick={() => updateLineItemQty(o.id, lineKey, li.quantity + 1)} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>+</button>
+                                  </div>
+                                  <span className="text-xs font-semibold tabular-nums w-16 text-right shrink-0" style={{ color: "var(--t-blue-deep)" }}>{gb.currency} {previewTotal.toFixed(2)}</span>
+                                  <button type="button" onClick={() => removeNewLineItem(o.id, lineKey)} className="w-5 h-5 rounded flex items-center justify-center shrink-0" style={{ background: "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.2)", color: "#DC2626", cursor: "pointer" }} title="Remove">✕</button>
+                                </div>
+                              );
+                            })}
+                            {(() => {
+                              const newProductIds = new Set(edit.lineItems.filter(li => !li.id && li.productId).map(li => li.productId!));
+                              const existingProductIds = new Set(o.lineItems.map(li => li.productId));
+                              const availableProducts = gbProducts.filter(p => p.active && !newProductIds.has(p.id) && !existingProductIds.has(p.id));
+                              return (
+                                <div className="oo-picker-wrap">
+                                  <OrderProductPicker products={availableProducts} currency={gb.currency} loading={gbProducts.length === 0}
+                                    onAdd={productId => addNewLineItem(o.id, productId)}
+                                    onAddCustom={item => addCustomLineItem(o.id, item)} />
+                                </div>
+                              );
+                            })()}
+                          </div>
+                          <p className="text-[10px] mt-1.5" style={{ color: "var(--t-muted)" }}>Order total will recalculate automatically on save.</p>
+                          {(() => {
+                            const added = edit.lineItems.filter(li => !li.id && (li.productId || li.customKey));
+                            if (added.length === 0) return null;
+                            if (!isPaidLike(gb.organiserCanEditPaymentStatus ? edit.paymentStatus : o.paymentStatus)) {
+                              return <p className="text-[10px] mt-1.5" style={{ color: "var(--t-muted)" }}>This order has not been paid yet, so the added products are simply included in the total the customer pays.</p>;
+                            }
+                            return (
+                              <div className="mt-2">
+                                <AddedProductPaymentRequest idPrefix={`order-${o.id}`} currency={gb.currency}
+                                  productsTotal={addedProductsTotal(edit)}
+                                  value={edit.requestPayment ?? NO_PAYMENT_REQUEST}
+                                  onChange={next => setEdits(prev => prev[o.id] ? { ...prev, [o.id]: { ...prev[o.id], requestPayment: next } } : prev)} />
+                              </div>
+                            );
+                          })()}
+                        </div>
                       )}
-                      <OrderTransactionEvidence groupBuyId={gb.id} orderId={o.id} order={o} />
+                        <div className="oo-section-save">
+                          {saveErr[o.id] && <p role="alert" className="oo-combine-error">{saveErr[o.id]}</p>}
+                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o)} disabled={saving[o.id]} title="Saves all changes to this order">
+                            {saving[o.id] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                            {saving[o.id] ? "Saving…" : "Save items"}
+                          </button>
+                        </div>
+                      </section>
+                      <section className="oo-section oo-edit-status" aria-label="Status and tracking">
+                        <h3 className="oo-section-title">Status and tracking</h3>
                       {(gb.organiserCanEditStatus || gb.organiserCanEditPaymentStatus) && (
                         <div className="grid grid-cols-2 gap-2">
                           {gb.organiserCanEditStatus && (
@@ -9757,10 +10057,6 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                           )}
                         </div>
                       )}
-                      <OrderAdditionalPayment groupBuyId={gb.id} orderId={o.id}
-                        amountDue={o.amountDue} currency={gb.currency} balancePaymentStatus={o.balancePaymentStatus}
-                        allowed={gb.organiserCanEditPaymentStatus} orderStatus={o.status}
-                        onSaved={async () => { closeEdit(o.id); await loadOrders(); }} />
                       {gb.organiserCanEditTracking && (
                         <div>
                           <label className="block text-[10px] font-bold mb-1.5" style={{ color: "var(--t-muted)" }}>Tracking Numbers</label>
@@ -9806,6 +10102,130 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                           />
                         </div>
                       )}
+                        <div className="oo-section-save">
+                          {saveErr[o.id] && <p role="alert" className="oo-combine-error">{saveErr[o.id]}</p>}
+                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o)} disabled={saving[o.id]} title="Saves all changes to this order">
+                            {saving[o.id] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                            {saving[o.id] ? "Saving…" : "Save status & tracking"}
+                          </button>
+                        </div>
+                      </section>
+                      <section className="oo-section oo-edit-delivery" aria-label="Delivery">
+                        <h3 className="oo-section-title">Delivery</h3>
+                      <OnwardDeliveryReadonly source={{ kind: "manager", scope: "organiser", gbId: gb.id, orderId: o.id }} />
+                      {gbReshippers.length > 0 && (
+                        <div className="oo-subfield">
+                          <label className="oo-subfield-label">
+                            <UserCheck className="w-4 h-4" /> Reshipper
+                            {o.reshipperUsername
+                              ? <span className="oo-pill oo-pill--info oo-pill--plain">Currently @{o.reshipperUsername}</span>
+                              : <span className="oo-pill oo-pill--neutral oo-pill--plain">None assigned</span>}
+                          </label>
+                          <div className="oo-subfield-row">
+                            <select
+                              value={reassignTarget[o.id] !== undefined ? reassignTarget[o.id] : (o.reshipperUsername ?? "")}
+                              onChange={e => setReassignTarget(prev => ({ ...prev, [o.id]: e.target.value }))}
+                              aria-label="Reshipper"
+                              className="oo-input"
+                            >
+                              <option value="">— No reshipper —</option>
+                              {gbReshippers.map(r => (
+                                <option key={r.reshipperUsername} value={r.reshipperUsername}>@{r.reshipperUsername}</option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => reassignReshipper(o)}
+                              disabled={reassigning[o.id]}
+                              className="oo-btn oo-btn--primary"
+                            >
+                              {reassigning[o.id] ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserCheck className="w-4 h-4" />}
+                              Assign
+                            </button>
+                          </div>
+                          {reassignResult[o.id]?.text && (
+                            <p className="text-[11px] font-semibold" style={{ color: reassignResult[o.id].ok ? "#16A34A" : "#DC2626" }}>
+                              {reassignResult[o.id].text}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {/* QR Code Upload */}
+                      <div className="oo-subfield">
+                        <label className="oo-subfield-label">
+                          <QrCode className="w-4 h-4" /> Delivery QR codes
+                        </label>
+                        {(["inpost", "royal-mail"] as const).map(courier => {
+                          const label = courier === "inpost" ? "InPost" : "Royal Mail";
+                          const existing = courier === "inpost" ? o.inpostQrCode : o.royalMailQrCode;
+                          const key = `${o.id}-${courier}`;
+                          const isUploading = orgQrSaving[key];
+                          const qrMsg = orgQrMsg[key];
+                          return (
+                            <div key={courier} className="oo-qr-row">
+                              <span className="oo-qr-courier">{label}</span>
+                              {existing ? (
+                                <div className="flex items-center gap-2">
+                                  {(existing.startsWith("data:") && !existing.startsWith("data:image/")) ? (
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => { const ci=existing.indexOf(","),b64=ci!==-1?existing.slice(ci+1):existing,raw=atob(b64),buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);const url=URL.createObjectURL(new Blob([buf],{type:"application/pdf"}));window.open(url,"_blank");setTimeout(()=>URL.revokeObjectURL(url),60000); }}
+                                        className="w-9 h-9 rounded border bg-white flex items-center justify-center text-base leading-none"
+                                        style={{ borderColor: "var(--t-border)" }}
+                                        title="Open PDF"
+                                      >📄</button>
+                                      <button
+                                        type="button"
+                                        onClick={() => { const ci=existing.indexOf(","),b64=ci!==-1?existing.slice(ci+1):existing,raw=atob(b64),buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);const url=URL.createObjectURL(new Blob([buf],{type:"application/pdf"}));const a=document.createElement("a");a.href=url;a.download=`qr-${o.id}-${courier}.pdf`;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000); }}
+                                        className="w-9 h-9 rounded border bg-white flex items-center justify-center text-[10px] font-bold"
+                                        style={{ borderColor: "var(--t-border)", color: "var(--t-text)" }}
+                                        title="Download PDF"
+                                      >↓</button>
+                                    </div>
+                                  ) : (
+                                    <img src={existing} alt={`${label} QR`} className="w-11 h-11 object-contain rounded-lg border bg-white p-0.5" style={{ borderColor: "var(--t-border)" }} />
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="oo-btn oo-btn--quiet"
+                                    style={{ color: "#DC2626" }}
+                                    disabled={isUploading}
+                                    onClick={() => uploadOrgQr(o.id, courier, null)}
+                                  >{isUploading ? "Removing…" : "Remove"}</button>
+                                </div>
+                              ) : (
+                                <label className="oo-btn oo-upload" style={{ opacity: isUploading ? 0.5 : 1 }}>
+                                  <Upload className="w-4 h-4" />
+                                  {isUploading ? "Uploading…" : "Upload QR"}
+                                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,application/pdf" className="hidden"
+                                    disabled={isUploading}
+                                    onChange={e => { const f = e.target.files?.[0]; if (f) uploadOrgQr(o.id, courier, f); e.target.value = ""; }}
+                                  />
+                                </label>
+                              )}
+                              {qrMsg?.text && <span className="text-[10px] font-semibold" style={{ color: qrMsg.ok ? "#16A34A" : "#DC2626" }}>{qrMsg.text}</span>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      </section>
+                      </div>
+                      <div className="oo-edit-col">
+                      <section className="oo-section oo-edit-payment" aria-label="Payment">
+                        <h3 className="oo-section-title">Payment</h3>
+                      {o.testPaymentTxHash && (
+                        <p className="text-[10px]" style={{ color: "var(--t-muted)" }}>
+                          Test payment{o.paymentTestAmount != null ? ` · ${gb.currency}${o.paymentTestAmount.toFixed(2)}` : ""}
+                          {o.paymentTxHash ? ` · Remaining payment · ${gb.currency}${(o.grandTotal - (o.paymentTestAmount ?? 0)).toFixed(2)}` : ""}
+                        </p>
+                      )}
+                      <OnwardPaymentReadonly source={{ kind: "organiser", gbId: gb.id, orderId: o.id }} />
+                      <OrderAdditionalPayment groupBuyId={gb.id} orderId={o.id}
+                        amountDue={o.amountDue} currency={gb.currency} balancePaymentStatus={o.balancePaymentStatus}
+                        allowed={gb.organiserCanEditPaymentStatus} orderStatus={o.status}
+                        onSaved={async () => { closeEdit(o.id); await loadOrders(); }}  items={o.balanceItems}
+                        />
                       {gb.organiserCanEditTxId && (
                         <div>
                           <label className="block text-[10px] font-bold mb-1.5" style={{ color: "var(--t-muted)" }}>Transaction IDs</label>
@@ -9838,214 +10258,46 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                           </div>
                         </div>
                       )}
-                      {gb.organiserCanEditQuantities && (
-                        <div>
-                          <label className="block text-[10px] font-bold mb-2" style={{ color: "var(--t-muted)" }}>Order Quantities</label>
-                          <div className="rounded-xl overflow-hidden" style={{ border: "1px solid var(--t-border)" }}>
-                            {o.lineItems.map((li) => {
-                              const editLi = edit.lineItems.find(e => e.id === li.id);
-                              const currentQty = editLi?.quantity ?? li.quantity;
-                              const willRemove = currentQty <= 0;
-                              const previewTotal = parseFloat((currentQty * li.unitPrice).toFixed(2));
-                              return (
-                                <div key={li.id} className="flex items-center gap-3 px-3 py-2" style={{ borderBottom: "1px solid var(--t-border)", background: willRemove ? "rgba(220,38,38,0.04)" : "var(--t-surface)", opacity: willRemove ? 0.7 : 1 }}>
-                                  <div className="flex-1 min-w-0">
-                                    <span className="text-xs font-medium truncate block" style={{ color: "var(--t-text)", textDecoration: willRemove ? "line-through" : "none" }}>{li.productName}</span>
-                                    {willRemove && <span className="text-[10px] font-bold" style={{ color: "#DC2626" }}>Will be removed</span>}
-                                  </div>
-                                  <span className="text-[10px]" style={{ color: "var(--t-muted)" }}>× {li.unitPrice.toFixed(2)}</span>
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    <button type="button" onClick={() => updateLineItemQty(o.id, li.id, Math.max(0, currentQty - 1))} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>−</button>
-                                    <input
-                                      type="number"
-                                      min={0}
-                                      step="any"
-                                      value={currentQty}
-                                      onChange={e => {
-                                        const v = parseFloat(e.target.value);
-                                        updateLineItemQty(o.id, li.id, isNaN(v) ? 0 : Math.max(0, v));
-                                      }}
-                                      className="w-14 h-6 px-1 text-center text-xs font-mono rounded"
-                                      style={{ background: "var(--t-surface2)", border: `1px solid ${willRemove ? "rgba(220,38,38,0.4)" : "var(--t-border)"}`, color: "var(--t-text)", outline: "none" }}
-                                    />
-                                    <button type="button" onClick={() => updateLineItemQty(o.id, li.id, currentQty + 1)} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>+</button>
-                                  </div>
-                                  <span className="text-xs font-semibold tabular-nums w-16 text-right shrink-0" style={{ color: willRemove ? "#DC2626" : previewTotal !== li.lineTotal ? "var(--t-blue-deep)" : "var(--t-muted)" }}>{willRemove ? "—" : `${gb.currency} ${previewTotal.toFixed(2)}`}</span>
-                                  <button type="button" onClick={() => updateLineItemQty(o.id, li.id, 0)} className="w-5 h-5 rounded flex items-center justify-center shrink-0" style={{ background: willRemove ? "rgba(220,38,38,0.15)" : "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.2)", color: "#DC2626", cursor: "pointer" }} title="Remove product">✕</button>
-                                </div>
-                              );
-                            })}
-                            {edit.lineItems.filter(li => !li.id && li.productId).map((li) => {
-                              const product = gbProducts.find(p => p.id === li.productId);
-                              if (!product) return null;
-                              const previewTotal = parseFloat((li.quantity * product.price).toFixed(2));
-                              return (
-                                <div key={li.productId} className="flex items-center gap-3 px-3 py-2" style={{ borderBottom: "1px solid var(--t-border)", background: "rgba(91,141,239,0.05)" }}>
-                                  <span className="flex-1 text-xs font-medium truncate" style={{ color: "var(--t-blue-deep)" }}>{product.name} <span className="text-[10px] font-normal" style={{ color: "var(--t-muted)" }}>NEW</span></span>
-                                  <span className="text-[10px]" style={{ color: "var(--t-muted)" }}>× {product.price.toFixed(2)}</span>
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    <button type="button" onClick={() => { const next = li.quantity - 1; if (next <= 0) removeNewLineItem(o.id, li.productId!); else updateLineItemQty(o.id, li.productId!, next); }} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>−</button>
-                                    <input
-                                      type="number"
-                                      min={0.5}
-                                      step="any"
-                                      value={li.quantity}
-                                      onChange={e => {
-                                        const v = parseFloat(e.target.value);
-                                        if (isNaN(v) || v <= 0) removeNewLineItem(o.id, li.productId!);
-                                        else updateLineItemQty(o.id, li.productId!, v);
-                                      }}
-                                      className="w-14 h-6 px-1 text-center text-xs font-mono rounded"
-                                      style={{ background: "var(--t-surface2)", border: "1px solid var(--t-border)", color: "var(--t-text)", outline: "none" }}
-                                    />
-                                    <button type="button" onClick={() => updateLineItemQty(o.id, li.productId!, li.quantity + 1)} className="w-6 h-6 rounded flex items-center justify-center text-sm font-bold" style={{ background: "var(--t-surface2)", color: "var(--t-text)", border: "1px solid var(--t-border)" }}>+</button>
-                                  </div>
-                                  <span className="text-xs font-semibold tabular-nums w-16 text-right shrink-0" style={{ color: "var(--t-blue-deep)" }}>{gb.currency} {previewTotal.toFixed(2)}</span>
-                                  <button type="button" onClick={() => removeNewLineItem(o.id, li.productId!)} className="w-5 h-5 rounded flex items-center justify-center shrink-0" style={{ background: "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.2)", color: "#DC2626", cursor: "pointer" }} title="Remove">✕</button>
-                                </div>
-                              );
-                            })}
-                            {(() => {
-                              const newProductIds = new Set(edit.lineItems.filter(li => !li.id && li.productId).map(li => li.productId!));
-                              const existingProductIds = new Set(o.lineItems.map(li => li.productId));
-                              const availableProducts = gbProducts.filter(p => p.active && !newProductIds.has(p.id) && !existingProductIds.has(p.id));
-                              const pickerVal = addProductPicker[o.id] ?? "";
-                              if (gbProducts.length === 0) {
-                                return (
-                                  <div className="flex items-center gap-2 px-3 py-2" style={{ background: "var(--t-surface2)", borderTop: "1px solid var(--t-border)" }}>
-                                    <span className="text-xs" style={{ color: "var(--t-muted)" }}>Loading products…</span>
-                                  </div>
-                                );
-                              }
-                              if (availableProducts.length === 0) {
-                                return (
-                                  <div className="flex items-center gap-2 px-3 py-2" style={{ background: "var(--t-surface2)", borderTop: "1px solid var(--t-border)" }}>
-                                    <span className="text-xs" style={{ color: "var(--t-muted)" }}>All GB products are already on this order.</span>
-                                  </div>
-                                );
-                              }
-                              return (
-                                <div className="flex items-center gap-2 px-3 py-2" style={{ background: "var(--t-surface2)", borderTop: "1px solid var(--t-border)" }}>
-                                  <select
-                                    value={pickerVal}
-                                    onChange={e => setAddProductPicker(prev => ({ ...prev, [o.id]: e.target.value }))}
-                                    className="flex-1 h-7 px-2 rounded text-xs"
-                                    style={{ background: "var(--t-surface)", border: "1px solid var(--t-border)", color: pickerVal ? "var(--t-text)" : "var(--t-muted)", outline: "none" }}
-                                  >
-                                    <option value="">+ Add product…</option>
-                                    {availableProducts.map(p => (
-                                      <option key={p.id} value={p.id}>{p.name}{p.mgSize ? ` — ${p.mgSize}` : ""} ({gb.currency} {p.price.toFixed(2)})</option>
-                                    ))}
-                                  </select>
-                                  <button
-                                    type="button"
-                                    disabled={!pickerVal}
-                                    onClick={() => { if (pickerVal) { addNewLineItem(o.id, pickerVal); setAddProductPicker(prev => ({ ...prev, [o.id]: "" })); } }}
-                                    className="h-7 px-3 rounded text-xs font-bold shrink-0"
-                                    style={{ background: pickerVal ? "var(--t-blue-deep)" : "var(--t-surface)", color: pickerVal ? "#fff" : "var(--t-muted)", border: "1px solid var(--t-border)", cursor: pickerVal ? "pointer" : "not-allowed", opacity: pickerVal ? 1 : 0.5 }}
-                                  >Add</button>
-                                </div>
-                              );
-                            })()}
-                          </div>
-                          <p className="text-[10px] mt-1.5" style={{ color: "var(--t-muted)" }}>Order total will recalculate automatically on save.</p>
+                        <div className="oo-section-save">
+                          {saveErr[o.id] && <p role="alert" className="oo-combine-error">{saveErr[o.id]}</p>}
+                          <button type="button" className="oo-btn oo-btn--primary" onClick={() => saveEdit(o)} disabled={saving[o.id]} title="Saves all changes to this order">
+                            {saving[o.id] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                            {saving[o.id] ? "Saving…" : "Save payment details"}
+                          </button>
                         </div>
-                      )}
-                      {gbReshippers.length > 0 && (
-                        <div className="rounded-xl p-3 space-y-2" style={{ background: "rgba(91,141,239,0.06)", border: "1px solid rgba(91,141,239,0.18)" }}>
-                          <label className="block text-[10px] font-bold flex items-center gap-1" style={{ color: "var(--t-blue-deep)" }}>
-                            <UserCheck className="w-3 h-3" /> Assign Reshipper
-                            {o.reshipperUsername && <span className="ml-1 font-normal" style={{ color: "var(--t-muted)" }}>— currently @{o.reshipperUsername}</span>}
-                          </label>
-                          <div className="flex gap-2">
-                            <select
-                              value={reassignTarget[o.id] !== undefined ? reassignTarget[o.id] : (o.reshipperUsername ?? "")}
-                              onChange={e => setReassignTarget(prev => ({ ...prev, [o.id]: e.target.value }))}
-                              className="flex-1 h-8 px-2 rounded-lg text-xs"
-                              style={{ background: "var(--t-surface)", border: "1px solid var(--t-border)", color: "var(--t-text)", outline: "none" }}
-                            >
-                              <option value="">— No reshipper —</option>
-                              {gbReshippers.map(r => (
-                                <option key={r.reshipperUsername} value={r.reshipperUsername}>@{r.reshipperUsername}</option>
-                              ))}
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => reassignReshipper(o)}
-                              disabled={reassigning[o.id]}
-                              className="h-8 px-3 rounded-lg text-xs font-bold text-white flex items-center gap-1"
-                              style={{ background: "var(--t-blue-deep)" }}
-                            >
-                              {reassigning[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <UserCheck className="w-3 h-3" />}
-                              Assign
-                            </button>
-                          </div>
-                          {reassignResult[o.id]?.text && (
-                            <p className="text-[11px] font-semibold" style={{ color: reassignResult[o.id].ok ? "#16A34A" : "#DC2626" }}>
-                              {reassignResult[o.id].text}
-                            </p>
-                          )}
-                        </div>
-                      )}
-                      {/* QR Code Upload */}
-                      <div className="rounded-xl p-3 space-y-2" style={{ background: "rgba(124,58,237,0.05)", border: "1px solid rgba(124,58,237,0.18)" }}>
-                        <label className="block text-[10px] font-bold flex items-center gap-1" style={{ color: "#7C3AED" }}>
-                          <QrCode className="w-3 h-3" /> QR Codes
+                      <OrderTransactionEvidence groupBuyId={gb.id} orderId={o.id} order={o} />
+                      </section>
+                      <section className="oo-section oo-edit-message" aria-label="Message the customer">
+                        <h3 className="oo-section-title">Message the customer</h3>
+                      <div className="space-y-2">
+                        <label className="block text-[10px] font-bold mb-1 flex items-center gap-1" style={{ color: "var(--t-blue-deep)" }}>
+                          <MessageSquare className="w-3 h-3" /> Send Telegram Message to Customer
                         </label>
-                        {(["inpost", "royal-mail"] as const).map(courier => {
-                          const label = courier === "inpost" ? "InPost" : "Royal Mail";
-                          const existing = courier === "inpost" ? o.inpostQrCode : o.royalMailQrCode;
-                          const key = `${o.id}-${courier}`;
-                          const isUploading = orgQrSaving[key];
-                          const qrMsg = orgQrMsg[key];
-                          return (
-                            <div key={courier} className="flex items-center gap-2 flex-wrap">
-                              <span className="text-[10px] font-semibold w-16 shrink-0" style={{ color: "#7C3AED" }}>{label}</span>
-                              {existing ? (
-                                <div className="flex items-center gap-2">
-                                  {(existing.startsWith("data:") && !existing.startsWith("data:image/")) ? (
-                                    <div className="flex items-center gap-1">
-                                      <button
-                                        type="button"
-                                        onClick={() => { const ci=existing.indexOf(","),b64=ci!==-1?existing.slice(ci+1):existing,raw=atob(b64),buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);const url=URL.createObjectURL(new Blob([buf],{type:"application/pdf"}));window.open(url,"_blank");setTimeout(()=>URL.revokeObjectURL(url),60000); }}
-                                        className="w-9 h-9 rounded border bg-white flex items-center justify-center text-base leading-none"
-                                        style={{ borderColor: "rgba(124,58,237,0.3)" }}
-                                        title="Open PDF"
-                                      >📄</button>
-                                      <button
-                                        type="button"
-                                        onClick={() => { const ci=existing.indexOf(","),b64=ci!==-1?existing.slice(ci+1):existing,raw=atob(b64),buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);const url=URL.createObjectURL(new Blob([buf],{type:"application/pdf"}));const a=document.createElement("a");a.href=url;a.download=`qr-${o.id}-${courier}.pdf`;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000); }}
-                                        className="w-9 h-9 rounded border bg-white flex items-center justify-center text-[10px] font-bold"
-                                        style={{ borderColor: "rgba(124,58,237,0.3)", color: "#7C3AED" }}
-                                        title="Download PDF"
-                                      >↓</button>
-                                    </div>
-                                  ) : (
-                                    <img src={existing} alt={`${label} QR`} className="w-9 h-9 object-contain rounded border bg-white p-0.5" style={{ borderColor: "rgba(124,58,237,0.3)" }} />
-                                  )}
-                                  <button
-                                    className="text-[10px] font-semibold disabled:opacity-50"
-                                    style={{ color: "#DC2626" }}
-                                    disabled={isUploading}
-                                    onClick={() => uploadOrgQr(o.id, courier, null)}
-                                  >{isUploading ? "…" : "Clear"}</button>
-                                </div>
-                              ) : (
-                                <label className="flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-semibold cursor-pointer transition-colors"
-                                  style={{ background: isUploading ? "var(--t-surface)" : "rgba(124,58,237,0.08)", border: "1px solid rgba(124,58,237,0.25)", color: "#7C3AED", opacity: isUploading ? 0.5 : 1 }}>
-                                  <Upload className="w-2.5 h-2.5" />
-                                  {isUploading ? "Uploading…" : "Upload"}
-                                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,application/pdf" className="hidden"
-                                    disabled={isUploading}
-                                    onChange={e => { const f = e.target.files?.[0]; if (f) uploadOrgQr(o.id, courier, f); e.target.value = ""; }}
-                                  />
-                                </label>
-                              )}
-                              {qrMsg?.text && <span className="text-[10px] font-semibold" style={{ color: qrMsg.ok ? "#16A34A" : "#DC2626" }}>{qrMsg.text}</span>}
-                            </div>
-                          );
-                        })}
+                        <textarea
+                          value={msgTexts[o.id] ?? ""}
+                          onChange={e => setMsgTexts(prev => ({ ...prev, [o.id]: e.target.value }))}
+                          placeholder={`Type a message to send directly to @${o.telegramUsername.replace(/^@/, "")} via Telegram…`}
+                          rows={2}
+                          className="w-full px-2 py-1.5 rounded-lg text-xs resize-none"
+                          style={{ background: "var(--t-surface)", border: "1px solid var(--t-border)", color: "var(--t-text)", outline: "none" }}
+                        />
+                        {msgResult[o.id]?.text && (
+                          <p className="text-[11px] mt-1 font-semibold" style={{ color: msgResult[o.id].ok ? "#16A34A" : "#DC2626" }}>{msgResult[o.id].text}</p>
+                        )}
+                        <button
+                          onClick={() => sendMsg(o)}
+                          disabled={msgSending[o.id] || !(msgTexts[o.id] ?? "").trim()}
+                          className="mt-1.5 h-7 px-3 rounded-lg text-[11px] font-bold flex items-center gap-1.5 text-white"
+                          style={{ background: "var(--t-blue)", opacity: (msgSending[o.id] || !(msgTexts[o.id] ?? "").trim()) ? 0.5 : 1 }}
+                        >
+                          {msgSending[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <SendHorizonal className="w-3 h-3" />}
+                          {msgSending[o.id] ? "Sending…" : "Send Message"}
+                        </button>
                       </div>
+                      </section>
+                      </div>
+                      </div>
+                      <div className="oo-edit-foot">
                       {saveErr[o.id] && <p className="text-xs text-red-500">{saveErr[o.id]}</p>}
                       <div className="flex gap-2 flex-wrap">
                         <button
@@ -10083,30 +10335,6 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                           </button>
                         ))}
                       </div>
-                      <div className="border-t pt-3" style={{ borderColor: "var(--t-border)" }}>
-                        <label className="block text-[10px] font-bold mb-1 flex items-center gap-1" style={{ color: "var(--t-blue-deep)" }}>
-                          <MessageSquare className="w-3 h-3" /> Send Telegram Message to Customer
-                        </label>
-                        <textarea
-                          value={msgTexts[o.id] ?? ""}
-                          onChange={e => setMsgTexts(prev => ({ ...prev, [o.id]: e.target.value }))}
-                          placeholder="Type a message to send directly to @{o.telegramUsername} via Telegram…"
-                          rows={2}
-                          className="w-full px-2 py-1.5 rounded-lg text-xs resize-none"
-                          style={{ background: "var(--t-surface)", border: "1px solid var(--t-border)", color: "var(--t-text)", outline: "none" }}
-                        />
-                        {msgResult[o.id]?.text && (
-                          <p className="text-[11px] mt-1 font-semibold" style={{ color: msgResult[o.id].ok ? "#16A34A" : "#DC2626" }}>{msgResult[o.id].text}</p>
-                        )}
-                        <button
-                          onClick={() => sendMsg(o)}
-                          disabled={msgSending[o.id] || !(msgTexts[o.id] ?? "").trim()}
-                          className="mt-1.5 h-7 px-3 rounded-lg text-[11px] font-bold flex items-center gap-1.5 text-white"
-                          style={{ background: "var(--t-blue)", opacity: (msgSending[o.id] || !(msgTexts[o.id] ?? "").trim()) ? 0.5 : 1 }}
-                        >
-                          {msgSending[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <SendHorizonal className="w-3 h-3" />}
-                          {msgSending[o.id] ? "Sending…" : "Send Message"}
-                        </button>
                       </div>
                     </div>
                   </motion.div>
@@ -10213,7 +10441,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                   )}
                   {o.grandTotal != null && (
                     <p className="text-[11px] font-semibold" style={{ color: "var(--t-fg)" }}>
-                      Total: £{Number(o.grandTotal).toFixed(2)}
+                      Total: {currencyPrefix(gb.currency)}{Number(o.grandTotal).toFixed(2)}
                     </p>
                   )}
                 </div>
@@ -12452,7 +12680,7 @@ export function OrganiserReshippersTab({ gb }: { gb: OrganiserGB }) {
   }
 
   const assignedUsernames = new Set(assignments.map(a => a.reshipperUsername));
-  const moneySymbol = gb.currency === "USD" ? "$" : gb.currency === "EUR" ? "€" : "£";
+  const moneySymbol = currencyPrefix(gb.currency);
   const uniqueReshipperNames = [...new Set(assignments.map(a => a.reshipperUsername.replace(/^@/, "")))];
   const reshipperTotals = uniqueReshipperNames.map(username => {
     const assignedOrders = orders.filter(order =>

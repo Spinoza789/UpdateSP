@@ -55,7 +55,7 @@ export function MarkOrdersPaid({ groupBuyId, orderIds, onSaved, label, allowed =
     </select> : <button type="button" disabled={disabled} onClick={openConfirmation}
       className="rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-50"
       data-testid={balance ? `mark-balance-paid-${orderIds[0]}` : undefined}
-      style={{ background: "var(--t-blue-10)", border: "1px solid var(--t-border)", color: "var(--t-blue-deep)" }}>{label ?? (balance ? "Mark balance paid" : "Mark as paid")}</button>}
+      style={{ background: "var(--t-blue-10)", border: "1px solid light-dark(rgba(27,58,122,0.25), rgba(147,197,253,0.45))", color: "light-dark(#1B3A7A, #BFDBFE)" }}>{label ?? (balance ? "Mark balance paid" : "Mark as paid")}</button>}
     {!allowed && <span className="text-xs" style={{ color: "var(--t-muted)" }}>Admin must enable payment-status editing for this group buy.</span>}
     {orderIds.length > 100 && <span className="text-xs" style={{ color: "var(--t-muted)" }}>Select up to 100 orders at a time.</span>}
     {result && <span role="status" className="text-xs" style={{ color: "var(--t-text)" }}>{result}</span>}

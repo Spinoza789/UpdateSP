@@ -87,6 +87,18 @@ describe("organiser transaction evidence", () => {
     expect((await get(signature)).status).toBe(200);
     expect(fixture.lookup).toHaveBeenCalledWith("Solana", signature);
   });
+  it.each(["ERC-20", "ERC-20 (Ethereum)", "Ethereum (ERC20)"])("looks up a payment recorded as %s on Ethereum", async network => {
+    fixture.order.paymentCryptoNetwork = network;
+    expect((await get()).status).toBe(200);
+    expect(fixture.lookup).toHaveBeenCalled();
+  });
+  it("looks up the on-chain payout hash of a settled AnonPay payment, but not an unrelated hash", async () => {
+    const payout = `0x${"e".repeat(64)}`;
+    fixture.order = { paymentTxHash: `anonpay:session-1|${payout}` };
+    expect((await get(payout)).status).toBe(200);
+    expect(fixture.lookup).toHaveBeenCalledWith("Ethereum", payout);
+    expect((await get(`0x${"f".repeat(64)}`)).status).toBe(404);
+  });
   it("does not look up another recorded EVM network on Ethereum", async () => {
     fixture.order.paymentCryptoNetwork = "BSC";
     expect((await get()).status).toBe(400);

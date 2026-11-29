@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import "./organiser-orders.css";
 import { orderTransactionReferences, transactionChain, transactionExplorer, type OrderTransactionReferences } from "@/lib/order-transaction-evidence";
 
 interface Evidence {
   status: "confirmed" | "pending" | "failed" | "unavailable";
   blockTime?: string | null; senderAddress?: string | null; message?: string;
-  transfers: Array<{ sender?: string; senderType?: "wallet" | "token_account" }>;
+  transfers: Array<{
+    sender?: string; senderType?: "wallet" | "token_account";
+    recipient?: string; recipientType?: "wallet" | "token_account"; amount?: string; currency?: string;
+  }>;
 }
 function Transaction({ groupBuyId, orderId, txid, label, network }: {
   groupBuyId: string; orderId: string; txid: string; label: string; network?: string | null;
@@ -39,50 +43,85 @@ function Transaction({ groupBuyId, orderId, txid, label, network }: {
   const addressKey = (value: string) => chain === "Ethereum" ? value.toLowerCase() : value;
   const senders = [...new Map((evidence?.transfers ?? []).flatMap(transfer =>
     transfer.sender ? [[`${transfer.senderType}:${addressKey(transfer.sender)}`, transfer] as const] : [])).values()];
+  // What was actually moved on-chain in this transaction, and where it went.
+  const payments = (evidence?.transfers ?? []).filter(transfer => transfer.recipient && transfer.amount && transfer.currency);
   const timestamp = evidence?.blockTime && !Number.isNaN(new Date(evidence.blockTime).getTime()) ? evidence.blockTime : null;
   const addressLink = (address: string) => chain === "Ethereum"
     ? `https://etherscan.io/address/${encodeURIComponent(address)}` : `https://solscan.io/account/${encodeURIComponent(address)}`;
-  const address = (value: string) => <a href={addressLink(value)} target="_blank" rel="noopener noreferrer"
-    className="break-all underline" style={{ overflowWrap: "anywhere", color: "var(--t-blue)" }}>{value}</a>;
-  return <div ref={ref} className="min-w-0 rounded-lg border p-2 text-[11px]" style={{ borderColor: "var(--t-border)", color: "var(--t-text)", overflowWrap: "anywhere" }}>
-    <p className="font-semibold">{label} · Transaction ID</p>
-    {explorer ? <a href={explorer} target="_blank" rel="noopener noreferrer" className="block break-all font-mono underline"
-      style={{ color: "var(--t-blue)" }}>{txid}<span className="block font-sans">Open in {chain === "Ethereum" ? "Etherscan" : "Solscan"} ↗</span></a>
-      : <p className="break-all font-mono">{txid}</p>}
+  const address = (value: string) => <a href={addressLink(value)} target="_blank" rel="noopener noreferrer">{value}</a>;
+  const explorerName = chain === "Ethereum" ? "Etherscan" : "Solscan";
+  // A plain-language label for references that are not on a supported chain.
+  const manualKind = txid.startsWith("fiat:") ? `${txid.slice(5).replace(/_/g, " ")} payment`
+    : txid.startsWith("anonpay:") ? "AnonPay payment" : txid === "credits" ? "Store credits" : null;
+  const statusTone = evidence?.status === "confirmed" ? "success" : evidence?.status === "failed" ? "danger" : "warning";
+  return <div ref={ref} className="oo-tx">
+    <div className="oo-tx-head">
+      <p>{label}</p>
+      {evidence && <span className={`oo-pill oo-pill--${statusTone}`} title="Blockchain status">{evidence.status}</span>}
+    </div>
+    <div>
+      <p className="oo-tx-caption">{manualKind ? "Reference" : "Transaction ID"}</p>
+      {explorer ? <a href={explorer} target="_blank" rel="noopener noreferrer" className="oo-tx-hash">{txid}
+        <span className="oo-tx-open">Open in {explorerName} ↗</span></a>
+        : <p className="oo-tx-hash">{manualKind ?? txid}</p>}
+    </div>
+    {manualKind && <p className="oo-tx-status">{txid.startsWith("anonpay:")
+      ? "AnonPay has not reported an on-chain payout transaction for this payment, so there is no blockchain record to show yet."
+      : "Not an on-chain payment, so there is no blockchain record to show."}</p>}
+    {!chain && !manualKind && <p className="oo-tx-status">
+      {network ? `Blockchain details are only available for Ethereum and Solana payments (recorded network: ${network}).`
+        : "Not a recognised Ethereum or Solana transaction ID, so blockchain details are unavailable."}
+    </p>}
     {chain && <>
-      {(!visible || query.isPending) && <p role="status">Loading blockchain payment details…</p>}
-      {evidence && <dl className="mt-2 space-y-1">
-        <div><dt className="font-semibold">Blockchain payment time (UTC)</dt><dd>{timestamp
+      {(!visible || query.isPending) && <p role="status" className="oo-tx-status">Loading blockchain payment details…</p>}
+      {evidence && <dl className="oo-tx-grid">
+        <div><dt>Blockchain payment time (UTC)</dt><dd>{timestamp
           ? <time dateTime={timestamp}>{new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "medium", timeZone: "UTC" }).format(new Date(timestamp))} UTC</time>
           : "Not available"}</dd></div>
         {senders.map(sender => <div key={`${sender.senderType}:${sender.sender}`}>
-          <dt className="font-semibold">{sender.senderType === "token_account" ? "Sender token account · owner unavailable" : "Sender wallet"}</dt>
+          <dt>{sender.senderType === "token_account" ? "Sender token account · owner unavailable" : "Sender wallet"}</dt>
           <dd>{address(sender.sender!)}</dd>
         </div>)}
         {evidence.senderAddress && !senders.some(sender => addressKey(sender.sender!) === addressKey(evidence.senderAddress!)) && <div>
-          <dt className="font-semibold">{chain === "Solana" ? "Transaction signer / fee payer" : "Transaction sender"}</dt>
+          <dt>{chain === "Solana" ? "Transaction signer / fee payer" : "Transaction sender"}</dt>
           <dd>{address(evidence.senderAddress)}</dd>
         </div>}
-        {!senders.length && !evidence.senderAddress && <div><dt className="font-semibold">Sender wallet</dt><dd>Not available</dd></div>}
-        <div><dt className="font-semibold">Blockchain status</dt><dd>{evidence.status}</dd></div>
+        {!senders.length && !evidence.senderAddress && <div><dt>Sender wallet</dt><dd>Not available</dd></div>}
       </dl>}
-      {(query.error || evidence?.message || evidence?.status === "unavailable") && <p role="alert" className="mt-1">
+      {payments.length > 0 && <details className="oo-tx-more">
+        <summary>More details</summary>
+        <dl className="oo-tx-grid">
+          {payments.map((transfer, index) => <div key={`${transfer.recipient}:${transfer.amount}:${index}`} className="oo-tx-transfer">
+            <div><dt>Amount sent</dt><dd><strong>{transfer.amount} {transfer.currency}</strong></dd></div>
+            <div>
+              <dt>{transfer.recipientType === "token_account" ? "Receiving token account" : "Receiving address"}</dt>
+              <dd>{address(transfer.recipient!)}</dd>
+            </div>
+          </div>)}
+        </dl>
+      </details>}
+      {(query.error || evidence?.message || evidence?.status === "unavailable") && <p role="alert" className="oo-tx-alert">
         {query.error instanceof Error ? query.error.message : evidence?.message ?? "Blockchain details are temporarily unavailable."}
       </p>}
-      {(query.isError || evidence && (!timestamp || evidence.status !== "confirmed")) && <button type="button" className="mt-1 underline"
+      {(query.isError || evidence && (!timestamp || evidence.status !== "confirmed")) && <button type="button" className="oo-tx-retry"
         disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? "Refreshing…" : "Retry blockchain lookup"}</button>}
-      {evidence && <p className="mt-1" style={{ color: "var(--t-muted)" }}>
-        Public blockchain details only; this does not verify the order payment. Senders may be exchange or contract wallets.
-      </p>}
     </>}
   </div>;
 }
-export function OrderTransactionEvidence({ groupBuyId, orderId, order }: {
+export function OrderTransactionEvidence({ groupBuyId, orderId, order, showEmpty = false }: {
   groupBuyId?: string; orderId: string; order: OrderTransactionReferences;
+  /** Say so explicitly when the order has no transaction, instead of rendering nothing. */
+  showEmpty?: boolean;
 }) {
   if (!groupBuyId) return null;
-  return <div className="min-w-0 space-y-2" aria-label="Payment transaction details">
-    {orderTransactionReferences(order).map(transaction => <Transaction key={`${groupBuyId}:${orderId}:${transaction.txid}`}
+  const transactions = orderTransactionReferences(order);
+  if (!transactions.length) {
+    return showEmpty ? <div className="oo-txs" aria-label="Payment transaction details">
+      <div className="oo-tx"><p className="oo-tx-status">No transaction has been recorded for this order yet, so there are no blockchain details.</p></div>
+    </div> : null;
+  }
+  return <div className="oo-txs" aria-label="Payment transaction details">
+    {transactions.map(transaction => <Transaction key={`${groupBuyId}:${orderId}:${transaction.txid}`}
       groupBuyId={groupBuyId} orderId={orderId} {...transaction} />)}
   </div>;
 }

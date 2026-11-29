@@ -59,6 +59,8 @@ export interface OrganiserOrder {
   balanceTxHash?: string;
   amountDue?: number;
   balancePaymentStatus?: string;
+  /** Write-only: ask the customer to pay for products added in this edit. */
+  requestPayment?: { mode: "products" } | { mode: "custom"; amount: number };
   currency?: string;
   trackingNumber?: string;
   internalNotes?: string;

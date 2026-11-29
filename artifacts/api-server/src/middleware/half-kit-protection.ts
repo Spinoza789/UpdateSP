@@ -1,6 +1,6 @@
 import { type Request, type Response, type NextFunction } from "express";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { db, pool, groupBuysTable, ordersTable, gbHalfKitClaimsTable as claims } from "@workspace/db";
+import { db, pool, groupBuysTable, ordersTable, gbHalfKitClaimsTable as claims, keepAliveOnConnectionErrors } from "@workspace/db";
 import { requireAdmin } from "./require-admin";
 import { requireOrganiser } from "./require-organiser";
 import { halfKitLegacyMutation } from "../lib/half-kit-protection-rules";
@@ -14,6 +14,13 @@ const protectionPool: typeof pool = new (pool.constructor as any)({
   ...pool.options, connectionString: pool.options.connectionString, password: pool.options.password,
   max: 4, idleTimeoutMillis: 10_000, connectionTimeoutMillis: 15_000, allowExitOnIdle: true,
 });
+// This pool is separate from the main one, so it needs the same safety nets: without them a
+// dropped lock connection is an uncaught error that stops the API.
+// (Test doubles for the pool have no event emitter, so only wire this up on a real pool.)
+if (typeof protectionPool.on === "function") {
+  protectionPool.on("error", error => console.error("[half-kit protection] Idle lock connection error:", error.message));
+  keepAliveOnConnectionErrors(protectionPool, "Half-kit lock");
+}
 const settingsFields = ["currency", "adminFeeEnabled", "adminFeeType", "adminFeeAmount", "adminFeeCountries"];
 function settingChanged(before: any, after: any, key: string) {
   if (after[key] === undefined) return false;

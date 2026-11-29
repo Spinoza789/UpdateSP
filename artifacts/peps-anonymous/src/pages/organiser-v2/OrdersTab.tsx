@@ -5,11 +5,13 @@ import { Search, Download, ChevronDown, Package, Clock, CheckCircle2, XCircle, X
 import { useIsMobile } from "@/hooks/use-mobile";
 import { PAYMENT_EXPORT_HEADERS, paymentExportCells, encodeCsv } from "@/lib/organiser-export-payments";
 import { V2_CARD_BORDER } from "./theme";
-import { fmtMoney } from "./data";
+import { fmtOrderMoney } from "./data";
 import { organiserApi } from "./api/organiser-api";
 import { useOrderRepository, useOrders } from "./domain/repository-context";
 import { MarkOrdersPaid } from "@/components/MarkOrdersPaid";
 import { OrderAdditionalPayment } from "@/components/OrderAdditionalPayment";
+import { AddedProductPaymentRequest } from "@/components/AddedProductPaymentRequest";
+import { NO_PAYMENT_REQUEST, isPaidLike, paymentRequestBody, paymentRequestError, type PaymentRequestDraft } from "@/lib/added-product-payment-request";
 import type { OrganiserOrder as Order, OrderStatus } from "./domain/order";
 import {
   cloneOrderFilters,
@@ -120,7 +122,9 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
   const [editInternalNotes, setEditInternalNotes] = useState("");
   const [editTxid, setEditTxid] = useState("");
   const [telegramMessage, setTelegramMessage] = useState("");
-  const [editProducts, setEditProducts] = useState<{ name: string; quantity: number; price: number }[]>([]);
+  const [editProducts, setEditProducts] = useState<Order["products"]>([]);
+  const [editPayment, setEditPayment] = useState<PaymentRequestDraft>(NO_PAYMENT_REQUEST);
+  const [editError, setEditError] = useState("");
   const [newProductName, setNewProductName] = useState("");
   const [newProductQuantity, setNewProductQuantity] = useState("1");
   const [newProductPrice, setNewProductPrice] = useState("");
@@ -151,9 +155,27 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
     setSelectedOrders([]);
   }, [supplierBatches.filter, supplierBatches.requestedOrderId, dispatchFilter]);
   const [showBulkAddProduct, setShowBulkAddProduct] = useState(false);
-  const [bulkProductName, setBulkProductName] = useState("");
   const [bulkProductQuantity, setBulkProductQuantity] = useState("1");
-  const [bulkProductPrice, setBulkProductPrice] = useState("");
+  const [bulkProductId, setBulkProductId] = useState("");
+  const [bulkPayment, setBulkPayment] = useState<PaymentRequestDraft>(NO_PAYMENT_REQUEST);
+  const [bulkAddSaving, setBulkAddSaving] = useState(false);
+  const [bulkAddMessage, setBulkAddMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  // The group buy's real catalogue: only these products can be saved on an order.
+  const [catalogue, setCatalogue] = useState<{ productId: string; name: string; price: number }[]>([]);
+  useEffect(() => {
+    setCatalogue([]);
+    if (!selectedGbId) return;
+    let cancelled = false;
+    organiserApi.products(selectedGbId).then(products => {
+      if (cancelled) return;
+      setCatalogue(products.filter(product => product.active !== false).map(product => ({
+        productId: product.id,
+        name: `${product.name}${product.mgSize ? ` ${product.mgSize}` : ""}`,
+        price: Number(product.price ?? 0),
+      })));
+    }).catch(() => { /* fall back to products seen on orders */ });
+    return () => { cancelled = true; };
+  }, [selectedGbId]);
 
   // Bulk task
   const [showBulkTaskModal, setShowBulkTaskModal] = useState(false);
@@ -168,9 +190,19 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
   const csvInputRef = useRef<HTMLInputElement>(null);
 
   // Get unique products from all orders (for dropdown)
-  const uniqueProducts = Array.from(
-    new Set(orders.flatMap(o => o.products.map(p => JSON.stringify({ name: p.name, price: p.price }))))
-  ).map(s => JSON.parse(s));
+  const uniqueProducts: { productId?: string; name: string; price: number }[] = catalogue.length > 0
+    ? catalogue
+    : Array.from(
+      new Set(orders.flatMap(o => o.products.map(p => JSON.stringify({ productId: p.productId, name: p.name, price: p.price }))))
+    ).map(s => JSON.parse(s));
+  const listCurrency = orders.find(order => order.currency)?.currency;
+  const bulkProduct = catalogue.find(product => product.productId === bulkProductId);
+  const bulkQuantity = Math.max(0, Number(bulkProductQuantity) || 0);
+  const bulkProductsTotal = bulkProduct ? Math.round(bulkProduct.price * bulkQuantity * 100) / 100 : 0;
+  // Products added in the open edit that the server can save (catalogue items).
+  const editAddedProducts = editProducts.filter(product => !product.id && product.productId);
+  const editAddedTotal = Math.round(editAddedProducts.reduce((sum, product) => sum + product.price * product.quantity, 0) * 100) / 100;
+  const editCanRequestPayment = editAddedProducts.length > 0 && isPaidLike(editingOrder?.paymentStatus);
 
   // Get unique countries and payment methods from orders (for filters)
   const uniqueCountries = useMemo(
@@ -210,6 +242,8 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
     setEditTxid(order.paymentProof?.value || "");
     setTelegramMessage("");
     setEditProducts([...order.products]);
+    setEditPayment(NO_PAYMENT_REQUEST);
+    setEditError("");
     setNewProductName("");
     setNewProductQuantity("1");
     setNewProductPrice("");
@@ -224,9 +258,12 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
 
   const saveOrderChanges = () => {
     if (!editingOrder) return;
+    const paymentError = editCanRequestPayment ? paymentRequestError(editPayment, editAddedTotal) : null;
+    if (paymentError) { setEditError(paymentError); return; }
     orderRepository.replaceOne(
       {
         ...editingOrder,
+        requestPayment: editCanRequestPayment ? paymentRequestBody(editPayment) : undefined,
         status: editStatus as OrderStatus,
         trackingNumber: editTrackingNumber || undefined,
         internalNotes: editInternalNotes || undefined,
@@ -272,35 +309,45 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
     );
   };
 
-  const bulkAddProductToOrders = () => {
+  const closeBulkAddProduct = () => {
+    setShowBulkAddProduct(false);
+    setBulkProductId("");
+    setBulkProductQuantity("1");
+    setBulkPayment(NO_PAYMENT_REQUEST);
+    setBulkAddMessage(null);
+  };
+
+  const bulkAddProductToOrders = async () => {
+    if (!selectedGbId || !bulkProduct || bulkAddSaving) return;
     const targetOrders = selectedOrders.length > 0
       ? selectedOrders
       : filteredOrders.map(order => order.id);
-    const price = Number(bulkProductPrice);
-    if (!bulkProductName.trim() || !Number.isFinite(price) || price < 0) return;
-    const product = {
-      name: bulkProductName.trim(),
-      quantity: parseInt(bulkProductQuantity, 10) || 1,
-      price,
-    };
-    orderRepository.updateMany(
-      targetOrders,
-      order => ({
-        ...order,
-        products: [...order.products, product],
-        total: order.total + product.quantity * product.price,
-      }),
-      {
-        type: "order.product_added",
-        actorId: "organiser",
-        summary: `Added ${product.name} to ${targetOrders.length} orders`,
-      },
-    );
-    setShowBulkAddProduct(false);
-    setBulkProductName("");
-    setBulkProductQuantity("1");
-    setBulkProductPrice("");
-    setSelectedOrders([]);
+    if (targetOrders.length === 0) return;
+    if (bulkQuantity <= 0) { setBulkAddMessage({ ok: false, text: "Enter a valid quantity." }); return; }
+    const paymentError = paymentRequestError(bulkPayment, bulkProductsTotal);
+    if (paymentError) { setBulkAddMessage({ ok: false, text: paymentError }); return; }
+    setBulkAddSaving(true);
+    setBulkAddMessage(null);
+    try {
+      const result = await organiserApi.bulkAddProduct(selectedGbId, {
+        orderIds: targetOrders, productId: bulkProduct.productId, quantity: bulkQuantity,
+        requestPayment: paymentRequestBody(bulkPayment),
+      });
+      setBulkAddMessage({
+        ok: true,
+        text: `Added ${result.productName} to ${result.added} order${result.added === 1 ? "" : "s"}`
+          + (result.skipped ? ` (${result.skipped} skipped)` : "")
+          + (result.paymentRequested ? ` · payment requested on ${result.paymentRequested} paid order${result.paymentRequested === 1 ? "" : "s"}` : "")
+          + ".",
+      });
+      setBulkPayment(NO_PAYMENT_REQUEST);
+      setSelectedOrders([]);
+      await orderRepository.load();
+    } catch (error) {
+      setBulkAddMessage({ ok: false, text: error instanceof Error ? error.message : "Could not add the product." });
+    } finally {
+      setBulkAddSaving(false);
+    }
   };
 
   const bulkAddTask = () => {
@@ -452,7 +499,17 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
 
   const addNewProduct = () => {
     if (newProductName && newProductPrice) {
+      const catalogueProduct = newProductMode === "existing"
+        ? uniqueProducts.find(product => product.name === newProductName) : undefined;
+      // The server keeps one row per product, so raising the quantity is the
+      // organiser's route for a product already on the order.
+      if (catalogueProduct?.productId && editProducts.some(product => product.productId === catalogueProduct.productId)) {
+        setEditError(`${newProductName} is already on this order. Change its quantity instead.`);
+        return;
+      }
+      setEditError("");
       setEditProducts(prev => [...prev, {
+        productId: catalogueProduct?.productId,
         name: newProductName,
         quantity: parseInt(newProductQuantity) || 1,
         price: parseFloat(newProductPrice),
@@ -978,8 +1035,8 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
         {quickViewOrder ? (
           <>
             <div className="mb-3"><OrderReference order={quickViewOrder} /></div>
-            <div className="atlas-drawer-summary"><AtlasStatusBadge tone={quickViewOrder.status === "pending" ? "warning" : quickViewOrder.status === "cancelled" ? "danger" : "success"}>{STATUS_CONFIG[quickViewOrder.status].label}</AtlasStatusBadge><strong>{fmtMoney(quickViewOrder.total, "GBP")}</strong><span>{quickViewOrder.paymentMethod} · {quickViewOrder.country}</span></div>
-            <AtlasDrawerSection title="Items"><div className="atlas-order-history">{quickViewOrder.products.map(product => <article key={product.name}><div><strong>{product.name}</strong><small>Quantity {product.quantity}</small></div><strong>{fmtMoney(product.price * product.quantity, "GBP")}</strong></article>)}</div></AtlasDrawerSection>
+            <div className="atlas-drawer-summary"><AtlasStatusBadge tone={quickViewOrder.status === "pending" ? "warning" : quickViewOrder.status === "cancelled" ? "danger" : "success"}>{STATUS_CONFIG[quickViewOrder.status].label}</AtlasStatusBadge><strong>{fmtOrderMoney(quickViewOrder.total, quickViewOrder.currency)}</strong><span>{quickViewOrder.paymentMethod} · {quickViewOrder.country}</span></div>
+            <AtlasDrawerSection title="Items"><div className="atlas-order-history">{quickViewOrder.products.map(product => <article key={product.name}><div><strong>{product.name}</strong><small>Quantity {product.quantity}</small></div><strong>{fmtOrderMoney(product.price * product.quantity, quickViewOrder.currency)}</strong></article>)}</div></AtlasDrawerSection>
             <AtlasDrawerSection title="Payment">
               {selectedGbId && <OrderAdditionalPayment groupBuyId={selectedGbId} orderId={quickViewOrder.id}
                 amountDue={quickViewOrder.amountDue} currency={quickViewOrder.currency ?? ""} balancePaymentStatus={quickViewOrder.balancePaymentStatus}
@@ -1004,7 +1061,7 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
                   View payment screenshot
                 </button>
               ) : null}
-              <OrderTransactionEvidence groupBuyId={selectedGbId} orderId={quickViewOrder.id} order={quickViewOrder} />
+              <OrderTransactionEvidence groupBuyId={selectedGbId} orderId={quickViewOrder.id} order={quickViewOrder} showEmpty />
             </AtlasDrawerSection>
             <AtlasDrawerSection title="Delivery"><dl className="atlas-detail-list"><div><dt>Shipping</dt><dd>{quickViewOrder.shippingOption}</dd></div><div><dt>Country</dt><dd>{quickViewOrder.country}</dd></div><div><dt>Tracking</dt><dd>{quickViewOrder.trackingNumber ?? "Not assigned"}</dd></div><div><dt>Created</dt><dd>{new Date(quickViewOrder.createdAt).toLocaleString("en-GB")}</dd></div></dl></AtlasDrawerSection>
             {quickViewOrder.internalNotes || quickViewOrder.flagged ? (
@@ -1113,7 +1170,7 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
                 Add Product to {selectedOrders.length} Order{selectedOrders.length !== 1 ? 's' : ''}
               </h3>
               <button
-                onClick={() => setShowBulkAddProduct(false)}
+                onClick={closeBulkAddProduct}
                 className="w-8 h-8 rounded-lg flex items-center justify-center transition-colors hover:bg-gray-100"
               >
                 <X className="w-4 h-4" style={{ color: "var(--t-subtle)" }} />
@@ -1122,47 +1179,47 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
 
             <div className="p-4 space-y-4">
               <div>
-                <label className="block text-[13px] font-bold mb-2" style={{ color: "var(--t-text)" }}>Product Name</label>
+                <label className="block text-[13px] font-bold mb-2" style={{ color: "var(--t-text)" }}>Product</label>
+                <select
+                  value={bulkProductId}
+                  onChange={(e) => setBulkProductId(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg text-[14px] bg-white"
+                  style={{ border: `1px solid ${V2_CARD_BORDER}`, color: "var(--t-text)" }}
+                >
+                  <option value="">{catalogue.length ? "Select a product..." : "No products available"}</option>
+                  {catalogue.map(product => (
+                    <option key={product.productId} value={product.productId}>
+                      {product.name} ({fmtOrderMoney(product.price, listCurrency)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[13px] font-bold mb-2" style={{ color: "var(--t-text)" }}>Quantity</label>
                 <input
-                  type="text"
-                  value={bulkProductName}
-                  onChange={(e) => setBulkProductName(e.target.value)}
-                  placeholder="e.g. Semaglutide 5mg"
+                  type="number"
+                  value={bulkProductQuantity}
+                  onChange={(e) => setBulkProductQuantity(e.target.value)}
+                  min="0.5"
+                  step="0.5"
                   className="w-full h-10 px-3 rounded-lg text-[14px]"
                   style={{ border: `1px solid ${V2_CARD_BORDER}`, color: "var(--t-text)" }}
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[13px] font-bold mb-2" style={{ color: "var(--t-text)" }}>Quantity</label>
-                  <input
-                    type="number"
-                    value={bulkProductQuantity}
-                    onChange={(e) => setBulkProductQuantity(e.target.value)}
-                    min="1"
-                    className="w-full h-10 px-3 rounded-lg text-[14px]"
-                    style={{ border: `1px solid ${V2_CARD_BORDER}`, color: "var(--t-text)" }}
-                  />
-                </div>
-                <div>
-                  <label className="block text-[13px] font-bold mb-2" style={{ color: "var(--t-text)" }}>Price (each)</label>
-                  <input
-                    type="number"
-                    value={bulkProductPrice}
-                    onChange={(e) => setBulkProductPrice(e.target.value)}
-                    placeholder="0.00"
-                    step="0.01"
-                    className="w-full h-10 px-3 rounded-lg text-[14px]"
-                    style={{ border: `1px solid ${V2_CARD_BORDER}`, color: "var(--t-text)" }}
-                  />
-                </div>
-              </div>
+              <AddedProductPaymentRequest idPrefix="v2-bulk-add" scope="bulk"
+                currency={orders.find(order => order.currency)?.currency ?? ""}
+                productsTotal={bulkProductsTotal} value={bulkPayment} onChange={setBulkPayment} />
+              {bulkAddMessage && (
+                <p className="text-[13px] font-semibold" role={bulkAddMessage.ok ? "status" : "alert"}
+                  style={{ color: bulkAddMessage.ok ? "#16a34a" : "#dc2626" }}>{bulkAddMessage.text}</p>
+              )}
             </div>
 
             <div className="p-4 border-t flex gap-2" style={{ borderColor: V2_CARD_BORDER }}>
               <button
-                onClick={() => setShowBulkAddProduct(false)}
+                onClick={closeBulkAddProduct}
                 className="flex-1 h-10 rounded-lg text-[14px] font-semibold"
                 style={{ background: "var(--t-surface2)", color: "var(--t-muted)" }}
               >
@@ -1170,11 +1227,11 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
               </button>
               <button
                 onClick={bulkAddProductToOrders}
-                disabled={!bulkProductName || !bulkProductPrice}
+                disabled={!bulkProduct || bulkAddSaving}
                 className="flex-1 h-10 rounded-lg text-[14px] font-semibold text-white disabled:opacity-40"
                 style={{ background: "var(--t-blue)" }}
               >
-                Add to Orders
+                {bulkAddSaving ? "Adding…" : "Add to Orders"}
               </button>
             </div>
           </div>
@@ -1219,7 +1276,7 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
                       </span>
                       <div className="flex-1 min-w-0">
                         <div className="text-[14px] font-semibold truncate" style={{ color: "var(--t-text)" }}>{product.name}</div>
-                        <div className="text-[12px]" style={{ color: "var(--t-subtle)" }}>{fmtMoney(product.price, "GBP")} each</div>
+                        <div className="text-[12px]" style={{ color: "var(--t-subtle)" }}>{fmtOrderMoney(product.price, editingOrder?.currency)} each</div>
                       </div>
                       <div className="flex items-center rounded-lg overflow-hidden shrink-0" style={{ border: `1px solid ${V2_CARD_BORDER}` }}>
                         <button
@@ -1285,7 +1342,7 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
                       <option value="">Select a product...</option>
                       {uniqueProducts.map((product, i) => (
                         <option key={i} value={product.name}>
-                          {product.name} ({fmtMoney(product.price, "GBP")})
+                          {product.name} ({fmtOrderMoney(product.price, listCurrency)})
                         </option>
                       ))}
                     </select>
@@ -1330,6 +1387,18 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
                     <Plus className="w-4 h-4" /> Add Product
                   </button>
                 </div>
+                {editAddedProducts.length > 0 && (editCanRequestPayment ? (
+                  <div className="mt-3">
+                    <AddedProductPaymentRequest idPrefix={`v2-order-${editingOrder.id}`}
+                      currency={editingOrder.currency ?? ""} productsTotal={editAddedTotal}
+                      value={editPayment} onChange={next => { setEditPayment(next); setEditError(""); }} />
+                  </div>
+                ) : (
+                  <p className="mt-2 text-[12px]" style={{ color: "var(--t-subtle)" }}>
+                    This order has not been paid yet, so the added products are simply included in the total the customer pays.
+                  </p>
+                ))}
+                {editError && <p className="mt-2 text-[12px] font-semibold" role="alert" style={{ color: "#dc2626" }}>{editError}</p>}
               </div>
 
               <div className="border-t border-dashed" style={{ borderColor: V2_CARD_BORDER }} />
@@ -1492,7 +1561,7 @@ export default function OrdersTab({ selectedGbId, highlightId, onOpenDispatch, c
               <div className="flex items-baseline justify-between mb-3">
                 <span className="text-[13px] uppercase tracking-wide" style={{ color: "var(--t-subtle)" }}>Total :</span>
                 <span className="text-[20px] font-extrabold" style={{ color: "var(--t-text)" }}>
-                  {fmtMoney(editProducts.reduce((sum, p) => sum + p.price * p.quantity, 0), "GBP")}
+                  {fmtOrderMoney(editProducts.reduce((sum, p) => sum + p.price * p.quantity, 0), editingOrder?.currency)}
                 </span>
               </div>
               <div className="flex gap-2.5">

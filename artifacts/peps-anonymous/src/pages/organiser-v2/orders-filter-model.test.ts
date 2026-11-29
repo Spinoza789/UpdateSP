@@ -101,7 +101,9 @@ test("test-payment selection combines with country, method, search and amount so
 test("both organiser screens expose the combined filter on mobile and desktop", () => {
   const legacy = readFileSync(new URL("../GbOrganiser.tsx", import.meta.url), "utf8");
   const modern = readFileSync(new URL("./OrdersTab.tsx", import.meta.url), "utf8");
-  assert.equal((legacy.match(/id: "test-payments", label: "Test Sent \/ Test OK"/g) ?? []).length, 2);
+  // The original dashboard now has one status tab strip shared by every screen size.
+  assert.equal((legacy.match(/id: "test-payments", label: "Test sent \/ Test OK"/g) ?? []).length, 1);
+  assert.doesNotMatch(legacy, /sm:hidden grid grid-cols-2 gap-2/);
   assert.match(legacy, /filter === "test-payments" \? reviewOrders\.filter\(matchesTestPayment\)/);
   assert.match(modern, /value: "test-payments", label: "Test Sent \/ Test OK"/);
 });

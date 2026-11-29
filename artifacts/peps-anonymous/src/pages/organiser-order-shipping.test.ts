@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
+import { isPaidLike, paymentRequestBody, paymentRequestError } from "../lib/added-product-payment-request";
 
 // Execute the actual editor save handler without importing the entire dashboard
 // (and all its unrelated page/session side effects) into a unit test.
@@ -37,11 +38,14 @@ async function save({ original, edited = original, locked = false, canEditQuanti
     }
     return { ok: true, json: async () => ({ order: { ...order, status: body.status } }) };
   });
-  const handler = new Function("edits", "gb", "fetch", "setSaving", "setSaveErr", "setOrders", "setSaveOk", "closeEdit", "setTimeout", javascript)(
+  // The handler also uses the real payment-request helpers for added products.
+  const handler = new Function("edits", "gb", "fetch", "setSaving", "setSaveErr", "setOrders", "setSaveOk", "closeEdit", "setTimeout",
+    "isPaidLike", "paymentRequestError", "paymentRequestBody", "addedProductsTotal", javascript)(
     { [order.id]: edit }, { id: "gb-1", organiserCanEditQuantities: canEditQuantities }, fetch,
     () => {}, (update: (value: typeof errors) => typeof errors) => { errors = update(errors); },
     (update: (value: typeof savedOrders) => typeof savedOrders) => { savedOrders = update(savedOrders); },
     () => {}, closeEdit, () => {},
+    isPaidLike, paymentRequestError, paymentRequestBody, () => 20,
   );
   await handler(order);
   return {

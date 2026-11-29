@@ -997,6 +997,11 @@ router.post("/admin/orders/:id/restore", async (req, res): Promise<void> => {
     res.status(404).json({ error: "Deleted order not found" });
     return;
   }
+  // Restoring an order retired by a merge would duplicate items and payments that already moved.
+  if (typeof order.deletedBy === "string" && order.deletedBy.startsWith("merged")) {
+    res.status(409).json({ error: "This order was merged into another order and cannot be restored." });
+    return;
+  }
   const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
   if (order.deletedAt! < cutoff) {
     res.status(410).json({ error: "Restore window has expired for this order" });
