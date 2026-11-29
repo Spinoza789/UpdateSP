@@ -1103,3 +1103,51 @@
 .oo-create .oo-edit-line > :first-child .truncate { font-size: 13.5px; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
 .oo-page .oo-create .oo-edit-line > :nth-child(3) input { height: 30px !important; min-height: 0 !important; width: 3rem; padding-block: 0 !important; }
 .oo-create .oo-edit-line button { width: 30px; height: 30px; }
+
+/* ══ Awaiting payment confirmation: sits above the orders page, same card + title-bar language ══ */
+.oo-pending {
+  --oo-line: color-mix(in srgb, var(--t-text) 12%, transparent); --oo-card: color-mix(in srgb, var(--t-text) 1%, var(--t-surface));
+  container-type: inline-size; margin-bottom: 16px; border-radius: 14px; overflow: hidden;
+  border: 1px solid color-mix(in srgb, #B45309 35%, var(--oo-line)); background: var(--oo-card);
+}
+:is(.dark, [data-theme="dark"]) .oo-pending { --oo-line: rgba(255, 255, 255, .12); --oo-card: color-mix(in srgb, #fff 3%, var(--t-surface)); }
+.oo-pending-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; padding: 11px 14px; background: #92400E; color: #fff; font-size: 14px; font-weight: 700; }
+.oo-pending-title small { font-size: 12.5px; font-weight: 500; color: rgba(255, 255, 255, .78); }
+.oo-pending-title b { margin-left: auto; min-width: 24px; height: 24px; padding: 0 8px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; background: rgba(255, 255, 255, .2); font-size: 12.5px; font-weight: 700; }
+.oo-pending-list { margin: 0; padding: 0; list-style: none; }
+.oo-pending-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "who amount" "proof proof" "actions actions";
+  align-items: center; gap: 10px 14px; padding: 12px 14px; border-left: 4px solid rgba(234, 179, 8, .68);
+}
+.oo-pending-row + .oo-pending-row { border-top: 1px solid var(--oo-line); }
+.oo-pending-who { grid-area: who; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.oo-pending .oo-avatar { width: 34px; height: 34px; font-size: 14px; }
+.oo-pending-who-text { display: grid; gap: 1px; min-width: 0; }
+.oo-pending-who-text b { font-size: 14.5px; font-weight: 650; color: var(--t-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.oo-pending-who-text > span { font-size: 12.5px; color: var(--t-muted); }
+.oo-pending-method { font-weight: 650; }
+:is(.dark, [data-theme="dark"]) .oo-pending-method { filter: brightness(1.7); }
+.oo-pending-amount { grid-area: amount; margin: 0; font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--t-text); white-space: nowrap; }
+.oo-pending-amount small { margin-right: 4px; font-size: 12px; font-weight: 600; color: var(--t-muted); }
+.oo-pending-proof { grid-area: proof; display: grid; gap: 8px; min-width: 0; }
+.oo-pending-tx { display: grid; gap: 3px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--oo-line); background: color-mix(in srgb, var(--t-text) 3%, var(--oo-card)); min-width: 0; }
+.oo-pending-tx span { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--t-muted); }
+.oo-pending-tx code { font-size: 12.5px; color: var(--t-text); overflow-wrap: anywhere; }
+.oo-pending-shot { display: block; max-width: 320px; border-radius: 10px; overflow: hidden; border: 1px solid var(--oo-line); background: color-mix(in srgb, var(--t-text) 3%, var(--oo-card)); }
+.oo-pending-actions { grid-area: actions; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.oo-pending-actions .oo-combine-error { flex-basis: 100%; margin: 0; }
+.oo-pending-actions .oo-btn { min-height: 38px; padding-inline: 14px; }
+.oo-pending .oo-btn.oo-pending-confirm { background: #15803D !important; border-color: transparent; color: #fff; }
+.oo-pending .oo-btn.oo-pending-confirm:hover:not(:disabled) { background: #166534 !important; }
+.oo-pending-reject { color: #B91C1C; border-color: color-mix(in srgb, #DC2626 35%, var(--oo-line)); }
+.oo-pending .oo-btn.oo-pending-reject.is-solid { background: #B91C1C !important; border-color: transparent; color: #fff; }
+:is(.dark, [data-theme="dark"]) .oo-pending-reject:not(.is-solid) { color: #FCA5A5; }
+.oo-pending-reason { flex: 1 1 220px; height: 38px; padding: 0 12px; border-radius: 10px; font-size: 13.5px; background: var(--oo-card); color: var(--t-text); border: 1px solid var(--oo-line); outline: none; }
+.oo-pending-reason:focus { border-color: var(--t-blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--t-blue) 18%, transparent); }
+@container (min-width: 760px) {
+  .oo-pending-row { grid-template-columns: minmax(180px, 1fr) minmax(0, 2fr) auto auto; grid-template-areas: "who proof amount actions"; }
+  .oo-pending-actions { flex-wrap: nowrap; }
+  .oo-pending-row:has(.oo-pending-reason) { grid-template-areas: "who proof amount ." "actions actions actions actions"; }
+  .oo-pending-row:has(.oo-pending-reason) .oo-pending-actions { flex-wrap: wrap; }
+}
+@media (pointer: coarse) { .oo-pending-actions .oo-btn { min-height: 44px; flex: 1 1 130px; justify-content: center; } .oo-pending-reason { height: 44px; flex-basis: 100%; } }

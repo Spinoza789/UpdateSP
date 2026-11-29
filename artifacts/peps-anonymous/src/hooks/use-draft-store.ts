@@ -116,6 +116,8 @@ interface DraftState {
 
   // Cancel the top-up carry-over so delivery can be chosen normally
   clearTopUp: () => void;
+  // Start a completely new, separate order in a group buy (normal delivery, own payment).
+  startNewOrderInGroup: (groupBuyId: string) => void;
 
   clearDraft: () => void;
 }
@@ -327,6 +329,14 @@ export const useDraftStore = create<DraftState>()(
       }),
 
       clearTopUp: () => set({ additionOfOrderId: null, additionRequestId: null, deliveryMethodId: '', deliveryMethod: '', deliveryPrice: 0 }),
+
+      startNewOrderInGroup: (groupBuyId) => set({
+        halfKitCheckout: null, orderId: null, code: null, groupBuyId,
+        additionOfOrderId: null, additionRequestId: null, orderType: null, wholesaleVendorId: null,
+        deliveryMethodId: '', deliveryMethod: '', deliveryPrice: 0, vendorShipping: 0, tip: 0, notes: '',
+        adminFee: 0, adminFeeLabel: null, testingContribution: 0,
+        lineItems: [{ id: generateId(), productId: '', productName: '', quantity: 1, unitPrice: 0, lineTotal: 0 }],
+      }),
 
       clearDraft: () => set({
         halfKitCheckout: null,

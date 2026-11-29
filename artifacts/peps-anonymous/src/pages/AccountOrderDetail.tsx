@@ -224,6 +224,7 @@ interface OrderDetail {
   groupBuyPaymentsEnabled: boolean | null;
   groupBuyDirectShippingPaymentsEnabled?: boolean | null;
   groupBuyAllowOrderAddons?: boolean;
+  groupBuyAcceptingOrders?: boolean;
   groupBuyAllowCredits?: boolean;
   groupBuyDeleteLocked?: boolean;
   customShippingRequiresAddress?: boolean;
@@ -2073,7 +2074,7 @@ export default function AccountOrderDetail() {
   const [, params] = useRoute("/account/orders/:id");
   const [, setLocation] = useLocation();
   const { account, isLoggedIn, isLoading: accountLoading } = useAccount();
-  const { loadExistingOrder, startTopUpOrder, orderId: draftOrderId, clearOrderId: clearDraftOrderId } = useDraftStore();
+  const { loadExistingOrder, startTopUpOrder, startNewOrderInGroup, orderId: draftOrderId, clearOrderId: clearDraftOrderId } = useDraftStore();
 
   const orderId = params?.id ?? null;
   const isAdminPreview = new URLSearchParams(window.location.search).get("adminPreview") === "1";
@@ -2182,6 +2183,13 @@ export default function AccountOrderDetail() {
     if (!order || refundActive) return;
     startTopUpOrder(order);
     setLocation(order.groupBuyId ? `/order?gbId=${order.groupBuyId}` : "/order");
+  };
+
+  // This order has gone to the vendor, so nothing can be added to it: start a separate order instead.
+  const handleNewOrder = () => {
+    if (!order?.groupBuyId) return;
+    startNewOrderInGroup(order.groupBuyId);
+    setLocation(`/order?gbId=${order.groupBuyId}`);
   };
 
   const handleApplyCredits = async () => {
@@ -3153,8 +3161,20 @@ export default function AccountOrderDetail() {
                       <div role="status" className="text-center text-sm p-3 rounded-md" style={{ color: "var(--t-muted)", background: "var(--t-surface2)", border: "1px solid var(--t-border)" }}>Refund request active — order edits, additional items, and cancellation are temporarily locked.</div>
                     ) : order.paymentStatus === "confirmed" && !order.additionOfOrderId && order.groupBuyAllowOrderAddons !== false && order.orderType !== "wholesale" && order.orderType !== "wholesale_shared" ? (
                       order.additionAvailability?.canAddItems === false ? (
-                        <div role="status" className="text-center text-sm p-3 rounded-md" style={{ color: "var(--t-muted)", background: "var(--t-surface2)", border: "1px solid var(--t-border)" }}>
-                          {order.additionAvailability.reason}
+                        <div className="space-y-2">
+                          <div role="status" className="text-center text-sm p-3 rounded-md" style={{ color: "var(--t-muted)", background: "var(--t-surface2)", border: "1px solid var(--t-border)" }}>
+                            {order.additionAvailability.reason}
+                            {order.groupBuyAcceptingOrders && order.groupBuyId && <> You can still place a new, separate order in this group buy.</>}
+                          </div>
+                          {order.groupBuyAcceptingOrders && order.groupBuyId && (
+                            <button
+                              className="w-full rounded-md text-sm font-semibold flex items-center justify-center gap-2 text-white transition-all active:scale-[0.99] hover:brightness-110"
+                              style={{ background: ACCENT, padding: "10px 16px" }}
+                              onClick={handleNewOrder}
+                            >
+                              <Plus className="w-4 h-4" /> Place a new order
+                            </button>
+                          )}
                         </div>
                       ) :
                       <button

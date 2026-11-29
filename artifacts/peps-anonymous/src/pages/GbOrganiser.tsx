@@ -6904,105 +6904,84 @@ function PendingConfirmationsPanel({ gb, onResolved }: { gb: OrganiserGB; onReso
   const methodColor = (m: string) => m === "revolut" ? "#0666EB" : m === "paypal" ? "#003087" : m === "anonpay" ? "#F97316" : "#64748B";
 
   return (
-    <div className="mb-5 rounded-2xl border-2 overflow-hidden" style={{ borderColor: "rgba(251,191,36,0.5)", background: "rgba(254,243,199,0.5)" }}>
-      <div className="flex items-center gap-2.5 px-4 py-3 border-b" style={{ borderColor: "rgba(251,191,36,0.3)", background: "rgba(251,191,36,0.12)" }}>
-        <Clock className="w-4.5 h-4.5 text-amber-600 shrink-0" style={{ width: 18, height: 18 }} />
-        <span className="font-bold text-amber-900 text-sm">Awaiting Payment Confirmation</span>
-        <span className="ml-auto text-xs font-bold px-2 py-0.5 rounded-full bg-amber-500 text-white">{pending.length}</span>
-      </div>
-      <div className="divide-y" style={{ "--tw-divide-opacity": "1" } as React.CSSProperties}>
-        {pending.map(p => (
-          <div key={p.id} className="px-4 py-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2.5">
-                <span className="font-mono text-xs font-bold px-2 py-1 rounded-lg" style={{ background: "rgba(251,191,36,0.2)", color: "#78350f" }}>{p.code}</span>
-                <span className="text-sm font-semibold" style={{ color: "var(--t-text)" }}>{p.telegramUsername}</span>
-                <span className="text-xs font-bold px-2 py-0.5 rounded-full text-white" style={{ background: methodColor(p.paymentMethod) }}>{methodLabel(p.paymentMethod)}</span>
+    <section className="oo-pending" aria-label="Awaiting payment confirmation">
+      <h2 className="oo-pending-title">
+        <Clock className="w-4 h-4" aria-hidden="true" />
+        <span>Awaiting payment confirmation</span>
+        <small>Check each payment arrived, then confirm or reject it</small>
+        <b>{pending.length}</b>
+      </h2>
+      <ul className="oo-pending-list">
+        {pending.map(p => {
+          const name = p.telegramUsername.replace(/^@/, "");
+          const busy = !!acting[p.id];
+          return (
+          <li key={p.id} className="oo-pending-row">
+            <div className="oo-pending-who">
+              <span className="oo-avatar" aria-hidden="true">{(name[0] ?? "?").toUpperCase()}</span>
+              <div className="oo-pending-who-text">
+                <b title={`@${name}`}>@{name}</b>
+                <span>#{p.code} · <span className="oo-pending-method" style={{ color: methodColor(p.paymentMethod) }}>{methodLabel(p.paymentMethod)}</span></span>
               </div>
-              <span className="text-sm font-black" style={{ color: "var(--t-text)" }}>{gb.currency}{p.grandTotal.toFixed(2)}</span>
             </div>
+            <p className="oo-pending-amount"><small>{gb.currency}</small>{p.grandTotal.toFixed(2)}</p>
 
-            {p.paymentScreenshot && (
-              <ImageLightbox
-                src={p.paymentScreenshot}
-                alt="Payment screenshot"
-                wrapperClassName="block rounded-xl overflow-hidden border group relative cursor-zoom-in"
-                wrapperStyle={{ borderColor: "rgba(251,191,36,0.35)" }}
-                thumbnailClassName="w-full max-h-40 object-contain bg-white/60"
-              />
-            )}
-
-            {p.testPaymentTxHash && (
-              <div className="rounded-xl px-3 py-2" style={{ background: "rgba(100,116,139,0.08)", border: "1px solid rgba(100,116,139,0.2)" }}>
-                <p className="text-[9px] font-bold uppercase tracking-widest mb-1" style={{ color: "#64748B" }}>
-                  Test TX{p.paymentTestAmount != null ? ` · ${gb.currency}${p.paymentTestAmount.toFixed(2)}` : ""}
-                </p>
-                <p className="font-mono text-[11px] break-all select-all" style={{ color: "var(--t-text)" }}>{p.testPaymentTxHash}</p>
+            {(p.paymentScreenshot || p.testPaymentTxHash || p.paymentTxHash) && (
+              <div className="oo-pending-proof">
+                {p.paymentScreenshot && (
+                  <ImageLightbox
+                    src={p.paymentScreenshot}
+                    alt="Payment screenshot"
+                    wrapperClassName="oo-pending-shot group relative cursor-zoom-in"
+                    thumbnailClassName="w-full max-h-40 object-contain"
+                  />
+                )}
+                {p.testPaymentTxHash && (
+                  <div className="oo-pending-tx">
+                    <span>Test transaction{p.paymentTestAmount != null ? ` · ${gb.currency} ${p.paymentTestAmount.toFixed(2)}` : ""}</span>
+                    <code className="select-all">{p.testPaymentTxHash}</code>
+                  </div>
+                )}
+                {p.paymentTxHash && (
+                  <div className="oo-pending-tx">
+                    <span>{p.testPaymentTxHash ? `Remaining transaction · ${gb.currency} ${(p.grandTotal - (p.paymentTestAmount ?? 0)).toFixed(2)}` : "Transaction ID"}</span>
+                    <code className="select-all">{p.paymentTxHash}</code>
+                  </div>
+                )}
               </div>
             )}
-            {p.paymentTxHash && (
-              <div className="rounded-xl px-3 py-2" style={{ background: "rgba(100,116,139,0.08)", border: "1px solid rgba(100,116,139,0.2)" }}>
-                <p className="text-[9px] font-bold uppercase tracking-widest mb-1" style={{ color: "#64748B" }}>
-                  {p.testPaymentTxHash ? `Remaining TX · ${gb.currency}${(p.grandTotal - (p.paymentTestAmount ?? 0)).toFixed(2)}` : "Transaction ID"}
-                </p>
-                <p className="font-mono text-[11px] break-all select-all" style={{ color: "var(--t-text)" }}>{p.paymentTxHash}</p>
-              </div>
-            )}
 
-            {errors[p.id] && <p className="text-xs text-red-600 font-medium">{errors[p.id]}</p>}
-
-            {rejectOpen.has(p.id) ? (
-              <div className="space-y-2">
-                <input
-                  value={rejectReason[p.id] ?? ""}
-                  onChange={e => setRejectReason(prev => ({ ...prev, [p.id]: e.target.value }))}
-                  placeholder="Reason for rejection (optional)"
-                  className="w-full px-3 py-2 rounded-xl text-xs border outline-none"
-                  style={{ borderColor: "rgba(251,191,36,0.4)", background: "rgba(255,255,255,0.8)" }}
-                />
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => setRejectOpen(s => { const n = new Set(s); n.delete(p.id); return n; })}
-                    className="flex-1 py-2 rounded-xl text-xs font-bold transition-all"
-                    style={{ background: "rgba(0,0,0,0.05)", color: "var(--t-muted)" }}
-                  >Cancel</button>
-                  <button
-                    onClick={() => reject(p)}
-                    disabled={acting[p.id] === "rejecting"}
-                    className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-bold text-white transition-all disabled:opacity-60"
-                    style={{ background: "#dc2626" }}
-                  >
-                    {acting[p.id] === "rejecting" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
-                    Reject
+            <div className="oo-pending-actions">
+              {errors[p.id] && <p role="alert" className="oo-combine-error">{errors[p.id]}</p>}
+              {rejectOpen.has(p.id) ? (
+                <>
+                  <input
+                    value={rejectReason[p.id] ?? ""}
+                    onChange={e => setRejectReason(prev => ({ ...prev, [p.id]: e.target.value }))}
+                    placeholder="Reason for rejection (optional)" aria-label={`Reason for rejecting order ${p.code}`}
+                    className="oo-pending-reason"
+                  />
+                  <button type="button" className="oo-btn" onClick={() => setRejectOpen(s => { const n = new Set(s); n.delete(p.id); return n; })}>Cancel</button>
+                  <button type="button" className="oo-btn oo-pending-reject is-solid" onClick={() => reject(p)} disabled={acting[p.id] === "rejecting"}>
+                    {acting[p.id] === "rejecting" ? <Loader2 className="w-4 h-4 animate-spin" /> : <X className="w-4 h-4" />} Reject payment
                   </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex gap-2">
-                <button
-                  onClick={() => confirm(p)}
-                  disabled={!!acting[p.id]}
-                  className="flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-xs font-bold text-white transition-all disabled:opacity-60"
-                  style={{ background: "#16a34a" }}
-                >
-                  {acting[p.id] === "confirming" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                  Confirm Payment
-                </button>
-                <button
-                  onClick={() => setRejectOpen(s => { const n = new Set(s); n.add(p.id); return n; })}
-                  disabled={!!acting[p.id]}
-                  className="flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-xs font-bold transition-all disabled:opacity-60"
-                  style={{ background: "rgba(220,38,38,0.1)", border: "1.5px solid rgba(220,38,38,0.3)", color: "#dc2626" }}
-                >
-                  <X className="w-3.5 h-3.5" />
-                  Reject
-                </button>
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-    </div>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="oo-btn oo-pending-reject" onClick={() => setRejectOpen(s => { const n = new Set(s); n.add(p.id); return n; })} disabled={busy}>
+                    <X className="w-4 h-4" /> Reject
+                  </button>
+                  <button type="button" className="oo-btn oo-pending-confirm" onClick={() => confirm(p)} disabled={busy}>
+                    {acting[p.id] === "confirming" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />} Confirm payment
+                  </button>
+                </>
+              )}
+            </div>
+          </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 

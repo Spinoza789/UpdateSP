@@ -558,6 +558,15 @@ export default function Review() {
                   : "The server will check your original order when you submit. If it is already confirmed in a supplier batch, these items will form a separate order with its own payment; otherwise they will be added to the original order."}
               {additionAdvice.data?.canAddItems !== false && !additionAdvice.isError && <> Delivery remains included and uses the original order's address.</>}
               {additionAdvice.isError && <button type="button" className="ml-2 underline" onClick={() => void additionAdvice.refetch()}>Retry check</button>}
+              {additionAdvice.data?.canAddItems === false && draft.groupBuyId && (
+                <div className="mt-3 space-y-2">
+                  <p>You can still order these items as a new, separate order with its own delivery and payment.</p>
+                  <button type="button" className="w-full rounded-md px-4 py-2.5 text-sm font-semibold text-white" style={{ background: "var(--t-blue-deep, #1B3A7A)" }}
+                    onClick={() => { draft.clearTopUp(); setLocation(`/order?gbId=${draft.groupBuyId}`); }}>
+                    Continue as a new order
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

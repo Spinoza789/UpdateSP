@@ -2310,6 +2310,8 @@ router.get("/account/orders/:id", requireAccount, async (req, res): Promise<void
   let groupBuyPaymentsEnabled: boolean | null = null;
   let groupBuyDirectShippingPaymentsEnabled: boolean | null = null;
   let groupBuyAllowOrderAddons = true;
+  // True while the group buy still takes brand-new orders, so a customer whose order has gone to the vendor can start another.
+  let groupBuyAcceptingOrders = false;
   let groupBuyAllowCredits = true;
   let customShippingRequiresAddress = false;
   let customShippingRequiresQrCode = false;
@@ -2335,10 +2337,13 @@ router.get("/account/orders/:id", requireAccount, async (req, res): Promise<void
         allowOrderAddons: groupBuysTable.allowOrderAddons,
         allowCredits: groupBuysTable.allowCredits,
         shippingOptions: groupBuysTable.shippingOptions,
+        status: groupBuysTable.status,
+        allowExtraOrders: groupBuysTable.allowExtraOrders,
       })
       .from(groupBuysTable)
       .where(eq(groupBuysTable.id, order.groupBuyId));
     groupBuyAllowOrderAddons = gb?.allowOrderAddons ?? true;
+    groupBuyAcceptingOrders = gb?.status === "active" || gb?.allowExtraOrders === true;
     groupBuyAllowCredits = gb?.allowCredits ?? false;
     groupBuyPaymentsEnabled = gb?.paymentsEnabled ?? true;
     groupBuyDirectShippingPaymentsEnabled = gb?.directShippingPaymentsEnabled ?? null;
@@ -2494,6 +2499,7 @@ router.get("/account/orders/:id", requireAccount, async (req, res): Promise<void
     groupBuyCryptoRefundsEnabled,
     groupBuyDirectShippingPaymentsEnabled,
     groupBuyAllowOrderAddons,
+    groupBuyAcceptingOrders,
     additionAvailability: order.groupBuyId ? await getAdditionAvailability(db, order) : null,
     groupBuyAllowCredits,
     groupBuyDeleteLocked,
