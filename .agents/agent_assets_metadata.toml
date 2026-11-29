@@ -316,3 +316,17 @@ mtime_ms = 1795984328373
 storage_uri = "gcs://replit-rams-assets-riker/rams/assets/repl:bbc34ef6-d242-429e-ba8d-882d8f2a859e/8ecd67bb-83cd-4282-9505-01a0f8d1421c/e265691b-7f6a-4e4e-8059-c4f9245cc0f5"
 storage_version_token = "1795984334923830"
 content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+[[outputs]]
+id = "SS48DpcQqxRJA8Xj7EDEO"
+uri = "file://generated-artifacts/Uther_Wholesale_FS3_Prices.csv"
+type = "table"
+title = "Uther Wholesale FS3 Prices — CSV"
+description = "216 supplier-price entries in USD, with product names and last-updated dates. Same data as the Excel sheet; shipping excluded."
+logical_id = "88af1b0a-f870-49f9-8586-a430a2d3401e"
+content_hash = "sha256:3e5676b73119dff81876fd8cf1165ab093ec25514f05b44d20431d6d68c79148"
+size = 11729
+mtime_ms = 1795984441544
+storage_uri = "gcs://replit-rams-assets-riker/rams/assets/repl:bbc34ef6-d242-429e-ba8d-882d8f2a859e/88af1b0a-f870-49f9-8586-a430a2d3401e/19744545-94ef-4f3f-90ed-4ee90178f406"
+storage_version_token = "1795984446032631"
+content_type = "text/csv"
