@@ -67,7 +67,7 @@ import { GroupBuyOrderBreakdown } from "@/components/GroupBuyOrderBreakdown";
 import { GroupBuyRefundQueue } from "@/components/GroupBuyRefundQueue";
 import { CreditPaymentPill } from "@/components/CreditPaymentPill";
 import { getCreditAdjustedTotal } from "@/lib/credit-payment";
-import { hasAppliedCredit } from "@/lib/credit-payment";
+import { getCreditPaymentStatus, hasAppliedCredit } from "@/lib/credit-payment";
 import { matchesCancelledOrRefunded, matchesTestPayment } from "@/lib/group-buy-order-filters";
 import { HalfKitManager } from "@/components/half-kits/HalfKitManager";
 import { GroupBuyUpdatesManager } from "@/components/group-buy-updates/GroupBuyUpdatesManager";
@@ -8444,6 +8444,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     : filter === "owing" ? reviewOrders.filter(o => (o.amountDue > 0 && o.balancePaymentStatus !== "confirmed" && o.balancePaymentStatus !== "waived"))
     : filter === "multiple" ? reviewOrders.filter(o => isMultipleGbOrder(o))
     : filter === "flagged" ? reviewOrders.filter(o => !!o.flaggedAt)
+    : filter === "credits" ? reviewOrders.filter(o => hasAppliedCredit(o.creditsApplied))
     : reviewOrders.filter(o => o.status.toLowerCase() === filter);
 
   // How many orders each status tab holds (same rules as the filter above).
@@ -8456,6 +8457,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
     : id === "owing" ? reviewOrders.filter(o => (o.amountDue > 0 && o.balancePaymentStatus !== "confirmed" && o.balancePaymentStatus !== "waived")).length
     : id === "multiple" ? reviewOrders.filter(o => isMultipleGbOrder(o)).length
     : id === "flagged" ? reviewOrders.filter(o => !!o.flaggedAt).length
+    : id === "credits" ? reviewOrders.filter(o => hasAppliedCredit(o.creditsApplied)).length
     : reviewOrders.filter(o => o.status.toLowerCase() === id).length;
 
   const baseFiltered = paymentMethodFilter === "all"
@@ -9022,7 +9024,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
         <div className="oo-tabs" role="tablist" aria-label="Filter orders by status">
           {/* The four colour-coded tabs use the same colours as the stripe on each order. */}
           {([{ id: "all", label: "All" }, { id: "paid", label: "Paid", tone: "paid" }, { id: "unpaid", label: "Unpaid", tone: "unpaid" },
-            { id: "owing", label: "Owing", tone: "owing" }, { id: "multiple", label: "Multiple orders", tone: "multiple" }, { id: "flagged", label: "Flagged", tone: "flagged" },
+            { id: "owing", label: "Owing", tone: "owing" }, { id: "multiple", label: "Multiple orders", tone: "multiple" }, { id: "flagged", label: "Flagged", tone: "flagged" }, { id: "credits", label: "Credits", tone: "credits" },
             { id: "pending_confirmation", label: "Pending confirmation" }, { id: "test-payments", label: "Test sent / Test OK" }, { id: "submitted", label: "Submitted" }, { id: "shipped", label: "Shipped" }, { id: "cancelled_refunded", label: "Cancelled / Refunded" }] as { id: string; label: string; tone?: string }[]).map(f => {
             const needsAttention = f.id === "pending_confirmation" && pendingConfirmationCount > 0;
             return (
@@ -9562,6 +9564,17 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
                       Owes {gb.currency} {o.amountDue.toFixed(2)}{o.balancePaymentStatus === "pending_confirmation" ? " · payment sent" : ""}
                     </span>
                   )}
+                  {(() => {
+                    const credit = getCreditPaymentStatus(o.creditsApplied, o.grandTotal);
+                    if (!credit) return null;
+                    const amount = `${gb.currency} ${Number(o.creditsApplied ?? 0).toFixed(2)}`;
+                    return (
+                      <span className="oo-pill oo-pill--plain oo-pill--credit"
+                        title={credit === "full" ? `The whole order total was paid with ${amount} of store credit` : `${amount} of store credit was used towards this order`}>
+                        {credit === "full" ? "Paid with credits" : `Part credits · ${amount}`}
+                      </span>
+                    );
+                  })()}
                   {!owesBalance && o.balancePaymentStatus === "confirmed" && <span className="oo-cell-note oo-cell-note--good" title="Outstanding balance verified / confirmed">Balance paid</span>}
                   {explorerLink && (
                     <a href={explorerLink.url} target="_blank" rel="noopener noreferrer" className="oo-cell-link"

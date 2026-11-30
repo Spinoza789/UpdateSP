@@ -1151,3 +1151,24 @@
   .oo-pending-row:has(.oo-pending-reason) .oo-pending-actions { flex-wrap: wrap; }
 }
 @media (pointer: coarse) { .oo-pending-actions .oo-btn { min-height: 44px; flex: 1 1 130px; justify-content: center; } .oo-pending-reason { height: 44px; flex-basis: 100%; } }
+
+/* ── Orders paid, or part paid, with store credit ── */
+.oo-page { --oo-credit: #0E7490; }
+:is(.dark, [data-theme="dark"]) .oo-page { --oo-credit: #67E8F9; }
+.oo-tab-dot[data-tone="credits"] { --oo-key: color-mix(in srgb, var(--oo-credit) 70%, transparent); }
+.oo-tab[aria-selected="true"] .oo-tab-dot[data-tone="credits"] { --oo-key: #67E8F9; }
+.oo-pill--credit { --oo-pill-fg: var(--oo-credit); white-space: nowrap; }
+/* Phones: a batch label can be wide, so payment and order status each get a full-width line; the total sits beside the customer. */
+@container oo-list (max-width: 759.98px) {
+  .oo-row {
+    grid-template-areas:
+      "check ref      tools"
+      ".     customer total"
+      ".     payment  payment"
+      ".     status   status"
+      ".     tags     tags";
+  }
+  .oo-cell--status { justify-self: start; align-self: start; min-width: 0; max-width: 100%; }
+  .oo-cell--status > * { max-width: 100%; }
+  .oo-total { align-self: center; }
+}
