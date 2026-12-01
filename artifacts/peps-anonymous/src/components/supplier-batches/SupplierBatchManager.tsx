@@ -346,6 +346,14 @@ export function BatchCard({ b, batches = [], busy, act, exportCsv, exportTxt, co
         {completed && ` · completed ${fmt(b.completion!.at)} by ${b.completion!.actor}`}
       </p>
       {b.releaseReason && <p className="text-xs" style={{ color: V.text }}>Release reason: {b.releaseReason}</p>}
+      {!!b.stockSwaps?.length && <div data-testid={`text-stock-swaps-${b.id}`} className="rounded-lg border p-2 text-xs space-y-1" style={{ borderColor: V.border, color: V.text }}>
+        <p className="font-semibold">Confirmed replacements from spare stock</p>
+        <p>The supplier products and reservations below are unchanged. Member orders show their replacement products.</p>
+        {b.stockSwaps.map((swap, index) => <p key={`${swap.orderId}-${index}`}>
+          Order #{swap.code} · confirmed {fmt(swap.createdAt)} by @{swap.actor}
+          {swap.refundDue > 0 ? ` · refund due ${swap.currency} ${swap.refundDue.toFixed(2)} (not recorded as paid)` : ""}
+        </p>)}
+      </div>}
       {blocked && (
         <ul role="alert" className="text-xs text-red-600 list-disc pl-4">
           {b.exceptions.map(x => <li key={x.orderId}><span className="font-mono">{x.code}</span>: {x.reason}</li>)}
@@ -353,7 +361,7 @@ export function BatchCard({ b, batches = [], busy, act, exportCsv, exportTxt, co
       )}
       <OrdersDetail p={b.snapshot} batch={b} batches={batches} scope={context.scope} busy={busy} act={act} />
       <BatchCorrection batch={b} batches={batches} scope={context.scope} busy={busy} onConfirm={act} />
-      {b.state === "prepared" && blocked && (
+      {b.state === "prepared" && blocked && !b.stockSwaps?.length && (
         <BatchRefreshReview batch={b} scope={context.scope} groupBuyId={context.groupBuyId} busy={busy}
           requestPreview={(path, body) => supplierRequest<BatchRefreshPreview>(context.scope, context.groupBuyId, path, body, "POST", context.headers)}
           onConfirm={(path, body) => act(path, body, "Batch updated. Reference kept; orders and payments are unchanged.")} />
@@ -388,7 +396,7 @@ export function BatchCard({ b, batches = [], busy, act, exportCsv, exportTxt, co
         <div className="flex flex-wrap gap-2">
           <button type="button" data-testid={`button-ordered-${b.id}`} disabled={busy || blocked} onClick={() => setMode("ordered")} className={btn} style={{ background: NAVY }}>Mark submitted to vendor</button>
           <button type="button" data-testid={`button-export-${b.id}`} disabled={busy || blocked} onClick={() => exportCsv(b.id)} className={ghost} style={{ borderColor: V.border, color: V.text }}><Download className="w-3.5 h-3.5" /> CSV</button>
-          <button type="button" data-testid={`button-release-${b.id}`} disabled={busy} onClick={() => setMode("release")} className={ghost} style={{ borderColor: V.border, color: "#b91c1c" }}>Release unsent batch</button>
+          <button type="button" data-testid={`button-release-${b.id}`} disabled={busy || !!b.stockSwaps?.length} onClick={() => setMode("release")} className={ghost} style={{ borderColor: V.border, color: "#b91c1c" }}>Release unsent batch</button>
         </div>
       )}
       {context.scope === "admin" && b.state !== "released" && <button type="button" disabled={busy || blocked} onClick={async () => {
@@ -545,7 +553,11 @@ function Body({ groupBuyId, scope, headers, onViewOrders, onDispatch }: Props) {
           <p className={label} style={{ color: "#8A9AAA" }}>Staff notifications</p>
           {d.events.map(e => (
             <p key={e.id} className="text-[11px]" style={{ color: V.text }}>
-               {fmt(e.createdAt)} · {e.kind === "ready_admin" ? "Batch ready — Admin" : e.kind === "ready" ? "Batch ready — organiser" : e.kind} · Telegram: <span className="font-semibold">{e.telegram}</span>
+               {fmt(e.createdAt)} · {e.kind === "ready_admin" ? "Batch ready — Admin" : e.kind === "ready" ? "Batch ready — organiser" : e.kind === "stock_swap" ? "Confirmed replacement from spares" : e.kind} · Telegram: <span className="font-semibold">{e.telegram}</span>
+              {e.kind === "stock_swap" && <span className="block pl-3" style={{ color: V.muted }}>
+                Order #{e.detail?.code} · {e.detail?.reference} · by @{e.detail?.actor} · supplier purchase unchanged
+                {Number(e.detail?.refundDue) > 0 ? ` · refund due ${e.detail?.currency ?? ""} ${Number(e.detail?.refundDue).toFixed(2)} (not paid)` : ""}
+              </span>}
               {e.kind === "refreshed" && e.detail?.before && e.detail?.after && <span className="block pl-3" style={{ color: V.muted }}>
                 {e.detail.reference} · {kits(e.detail.before.kits)} → {kits(e.detail.after.kits)} kits · {e.detail.changes?.length ?? 0} changed orders · by {e.detail.actor}
               </span>}

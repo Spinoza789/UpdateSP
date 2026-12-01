@@ -16,6 +16,9 @@ const fixture = vi.hoisted(() => ({
   queries: [] as string[],
   release: vi.fn(),
 }));
+// Reconciliation is a separate worker. Do not let its delayed SELECTs pollute
+// the authentication-order assertions or touch this suite's narrow DB double.
+vi.mock("../lib/supplier-batch-worker", () => ({ requestSupplierReconciliation: vi.fn() }));
 
 vi.mock("@workspace/db", async () => {
   const schema = await import("../../../../lib/db/src/schema");

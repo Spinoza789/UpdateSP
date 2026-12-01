@@ -131,6 +131,16 @@ test("toApiOrderPatch never sends a payment request without a product change", (
   assert.deepEqual(toApiOrderPatch(pendingOrder, next), {});
 });
 
+test("toApiOrderPatch explicitly removes the old line when replacing a product", () => {
+  const next: OrganiserOrder = {
+    ...pendingOrder,
+    products: [{ productId: "product-2", name: "Replacement", quantity: 1, price: 20 }],
+  };
+  assert.deepEqual(toApiOrderPatch(pendingOrder, next), {
+    lineItems: [{ id: undefined, productId: "product-2", quantity: 1 }, { id: "line-1", quantity: 0 }],
+  });
+});
+
 test("failed loads expose an error without replacing the previous snapshot", async () => {
   const client: ApiOrderClient = {
     async listOrders() { throw new Error("Network unavailable"); },

@@ -79,6 +79,7 @@ import { OrderTransactionEvidence } from "@/components/OrderTransactionEvidence"
 import "@/components/organiser-orders.css";
 import { DateRangeField, dateRangeSummary } from "@/components/DateRangeField";
 import { OrderProductPicker } from "@/components/OrderProductPicker";
+import { confirmOrganiserStockSwap } from "@/lib/organiser-stock-swap";
 import { orderTransactionReferences, transactionExplorer } from "@/lib/order-transaction-evidence";
 import { ManagedTelegramUsername } from "@/components/ManagedTelegramUsername";
 import { canonicalReshipperUsername, filterAssignedFulfilmentOrders } from "@/lib/reshipper-fulfilment";
@@ -8350,23 +8351,33 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
       const quantitiesChanged = edit.lineItems.length !== o.lineItems.length
         || o.lineItems.some(original => !edit.lineItems.some(line =>
           line.id === original.id && Number(line.quantity) === Number(original.quantity)));
+      const itemsChanging = savesItems && gb.organiserCanEditQuantities && quantitiesChanged;
+      const currentTracking = o.trackingNumbers ?? (o.trackingNumber ? [o.trackingNumber] : []);
+      const currentTxids = o.paymentTxHashes ?? (o.paymentTxHash ? [o.paymentTxHash] : []);
+      const body = {
+        ...(savesStatus ? {
+          ...(!itemsChanging || edit.status !== o.status ? { status: edit.status } : {}),
+          ...(!itemsChanging || edit.paymentStatus !== o.paymentStatus ? { paymentStatus: edit.paymentStatus } : {}),
+          ...(!itemsChanging || edit.adminNotes.trim() !== (o.adminNotes ?? "").trim() ? { adminNotes: edit.adminNotes.trim() || null } : {}),
+          ...(!itemsChanging || JSON.stringify(edit.trackingNumbers.filter(Boolean)) !== JSON.stringify(currentTracking)
+            ? { trackingNumbers: edit.trackingNumbers.filter(Boolean) } : {}),
+        } : {}),
+        ...(savesPayment && (!itemsChanging || JSON.stringify(edit.paymentTxHashes.filter(Boolean)) !== JSON.stringify(currentTxids))
+          ? { paymentTxHashes: edit.paymentTxHashes.filter(Boolean) } : {}),
+        lineItems: itemsChanging ? edit.lineItems : undefined,
+        requestPayment: requestsPayment ? paymentRequestBody(edit.requestPayment) : undefined,
+      };
       const res = await fetch(`/api/organiser/group-buys/${gb.id}/orders/${o.id}`, {
         method: "PATCH", credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(savesStatus ? {
-            status: edit.status,
-            paymentStatus: edit.paymentStatus,
-            adminNotes: edit.adminNotes.trim() || null,
-            trackingNumbers: edit.trackingNumbers.filter(Boolean),
-          } : {}),
-          ...(savesPayment ? { paymentTxHashes: edit.paymentTxHashes.filter(Boolean) } : {}),
-          lineItems: savesItems && gb.organiserCanEditQuantities && quantitiesChanged ? edit.lineItems : undefined,
-          requestPayment: requestsPayment ? paymentRequestBody(edit.requestPayment) : undefined,
-        }),
+        body: JSON.stringify(body),
       });
-      const data = await res.json();
-      if (!res.ok) { setSaveErr(prev => ({ ...prev, [o.id]: data.error || "Failed to save" })); return; }
+      let data = await res.json();
+      if (!res.ok) {
+        if (data.code === "supplier_batch_locked" && itemsChanging) {
+          data = await confirmOrganiserStockSwap(`/api/organiser/group-buys/${gb.id}/orders/${o.id}`, body);
+        } else { setSaveErr(prev => ({ ...prev, [o.id]: data.error || "Failed to save" })); return; }
+      }
       setOrders(prev => prev.map(ord => ord.id === o.id ? {
         ...ord,
         status: data.order.status,
@@ -8402,7 +8413,7 @@ function OrdersTab({ gb }: { gb: OrganiserGB }) {
           },
         }));
       }
-    } catch { setSaveErr(prev => ({ ...prev, [o.id]: "Connection error" })); }
+    } catch (error) { setSaveErr(prev => ({ ...prev, [o.id]: error instanceof Error ? error.message : "Connection error" })); }
     finally { setSaving(prev => ({ ...prev, [o.id]: false })); }
   };
 

@@ -135,6 +135,7 @@ export async function halfKitProtection(req: Request, res: Response, next: NextF
     await cleanup();
     if (!res.headersSent) res.status((error as any)?.status ?? 409).json({
       error: (error as any)?.message ?? "Another payment or half-kit change is in progress. Please retry.",
+      ...((error as any)?.code ? { code: (error as any).code } : {}),
     });
   }
 }

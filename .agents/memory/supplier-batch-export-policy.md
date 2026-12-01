@@ -13,6 +13,20 @@ changing members' orders, payments or delivery statuses, or sending notification
 **How to apply:** Never infer completion from submission alone, release completed
 allocations back to the queue, or send member alerts for completing/reopening.
 
+Organisers with order and quantity editing enabled may explicitly confirm a member
+product swap fulfilled from spare stock, including after supplier submission.
+Keep the original supplier purchase, batch reference and reservations unchanged;
+never requeue the replacement for purchase. Show any net extra payment or refund
+as due, not automatically paid.
+
+**Why:** The user explained that they ordered spares and explicitly approved
+confirmed product swaps rather than releasing the batch.
+
+**How to apply:** Require a reviewed old/new product confirmation, retain who
+approved it, and preserve payment, refund and protected half-kit safeguards.
+This is an acknowledged member-fulfilment exception, not permission to rewrite
+supplier snapshots or broadly disable batch protection.
+
 Batch packing slips must show only the quantities allocated to the selected batch,
 not the customer's entire order, and remain printable without a reshipper.
 

@@ -20,6 +20,7 @@ import { buildPreparedBatchRefresh, refreshedOrderSnapshot } from "./supplier-ba
 import { correctionSnapshots } from "./supplier-batch-correction-model";
 import { appendedBatchOrders, postPreparationAdditions, splitBatchQuantities, reservationBatch, wholeSnapshot, type QuantityMove } from "./supplier-batch-additions";
 import { planMoveUndo, undoMove } from "./supplier-batch-undo";
+import { acknowledgedStockSwap } from "./supplier-stock-swap-model";
 
 type Database = typeof db;
 const emptyConfig: SupplierConfig = { enabled: false, telegramAlerts: false, showToMembers: false, regions: [] };
@@ -73,13 +74,15 @@ async function load(tx: any, id: string) {
   const elig = ids.length ? await tx.select().from(eligibility).where(inArray(eligibility.orderId, ids)) : [];
   return { stored, config, all, history, used, elig };
 }
-function mismatch(batch: any, order: any, currentEligibility: any) {
+function mismatch(batch: any, order: any, currentEligibility: any, swaps: any[] = []) {
   const old = batch.snapshot.orders.find((o: BatchOrder) => o.id === order?.id);
   if (!order || !old) return "Order is missing or moved out of this group buy";
-  const reason = eligibleOrder(order, batch.state === "ordered" || !!old.fullOrder, !!currentEligibility?.reviewedAt);
+  const swapped = acknowledgedStockSwap(batch, order, swaps);
+  const reason = eligibleOrder(swapped ? { ...order, amountDue: 0 } : order,
+    batch.state === "ordered" || !!old.fullOrder, !!currentEligibility?.reviewedAt);
   if (reason) return reason;
   // Settling timestamps don't alter a purchased snapshot; material product/money changes do.
-  return fingerprint(refreshedOrderSnapshot(order, wholeSnapshot(old)))
+  return !swapped && fingerprint(refreshedOrderSnapshot(order, wholeSnapshot(old)))
     !== fingerprint(wholeSnapshot(old)) ? "Products, destination, member or order amounts changed since preparation" : null;
 }
 export async function state(tx: any, group: any, reconcile = true) {
@@ -163,7 +166,14 @@ export async function state(tx: any, group: any, reconcile = true) {
     .where(and(eq(events.groupBuyId, id), eq(events.kind, "wholesale_checkout")));
   const completions = await tx.select().from(events).where(and(eq(events.groupBuyId, id), eq(events.kind, "completion")))
     .orderBy(desc(events.createdAt), desc(events.id));
+  const swaps = await tx.select().from(events).where(and(eq(events.groupBuyId, id), eq(events.kind, "stock_swap")))
+    .orderBy(asc(events.createdAt), asc(events.id));
   const history = data.history.map((b: any) => ({
+    stockSwaps: swaps.filter((e: any) => e.detail.batchId === b.id).map((e: any) => ({
+      orderId: e.detail.orderId, code: e.detail.code, actor: e.detail.actor, createdAt: asDate(e.createdAt),
+      currency: e.detail.currency ?? group.currency ?? "USD",
+      refundDue: e.detail.refundDue, difference: e.detail.difference,
+    })),
     completion: (() => {
       const e = completions.find((e: any) => e.detail.batchId === b.id);
       return e ? { id: e.id, completed: e.detail.completed, at: asDate(e.createdAt), actor: e.detail.actor } : null;
@@ -182,7 +192,7 @@ export async function state(tx: any, group: any, reconcile = true) {
       }),
     ...b, lateOrders: appendedBatchOrders(b, additionHistory),
     additions: postPreparationAdditions(b, additionHistory, orderEdits), exceptions: b.state === "released" ? [] : b.snapshot.orders.flatMap((old: BatchOrder) => {
-      const reason = mismatch(b, data.all.find((o: any) => o.id === old.id), data.elig.find((e: any) => e.orderId === old.id));
+      const reason = mismatch(b, data.all.find((o: any) => o.id === old.id), data.elig.find((e: any) => e.orderId === old.id), swaps);
       return reason ? [{ orderId: old.id, code: old.code, reason }] : [];
     }),
   }));
@@ -298,6 +308,7 @@ async function preparedRefresh(tx: any, group: any, batchId: string, expectedBat
   const batch = data.history.find((b: any) => b.id === batchId);
   if (!batch) throw new SupplierBatchError("Batch not found.", 404);
   if (batch.state !== "prepared") throw new SupplierBatchError("Only prepared batches can be updated, before supplier submission.");
+  await assertNoStockSwaps(tx, group.id, batchId);
   if (batch.snapshot.token !== expectedBatchToken) throw new SupplierBatchError("The batch changed. Load a fresh preview and review it before updating.");
   const actual = await tx.select().from(allocations).where(eq(allocations.batchId, batchId))
     .orderBy(asc(allocations.orderId)).for("update");
@@ -370,6 +381,9 @@ export async function orderSupplierBatch(id: string, batchId: string, actor: Upd
     }
     const partialIds = batch.snapshot.orders.filter((o: BatchOrder) => o.fullOrder).map((o: BatchOrder) => o.id);
     const normalIds = ids.filter((orderId: string) => !partialIds.includes(orderId));
+    // state() has verified these exact spare-stock changes against their audit
+    // records. Their extra member balance is not a new supplier purchase.
+    const swappedIds = batch.stockSwaps.map((swap: any) => swap.orderId).filter((orderId: string) => ids.includes(orderId));
     const anchored = await tx.select().from(allocations).where(eq(allocations.batchId, batchId));
     if (anchored.some((a: any) => !ids.includes(a.orderId))) throw new SupplierBatchError("Batch allocation mismatch. Contact Admin for review.");
     const changed = await tx.update(ordersTable).set({ status: "Processing", updatedAt: new Date() })
@@ -377,7 +391,8 @@ export async function orderSupplierBatch(id: string, batchId: string, actor: Upd
         and(inArray(ordersTable.id, normalIds), eq(ordersTable.status, "Submitted")),
         and(inArray(ordersTable.id, partialIds), eq(ordersTable.status, "Processing"))),
         eq(ordersTable.paymentStatus, "confirmed"), isNull(ordersTable.deletedAt),
-        sql`coalesce(${ordersTable.amountDue},0) <= 0`)).returning({ id: ordersTable.id });
+        or(sql`coalesce(${ordersTable.amountDue},0) <= 0`,
+          ...(swappedIds.length ? [inArray(ordersTable.id, swappedIds)] : [])))).returning({ id: ordersTable.id });
     if (changed.length !== ids.length) throw new SupplierBatchError("An order changed while this batch was being processed. Reload and review.");
     await tx.update(batches).set({ state: "ordered", orderedAt: new Date(), orderedBy: actor.username }).where(eq(batches.id, batchId));
     await audit(tx, id, actor.username, "ordered", { batchId, reference: batch.reference, processedOrderIds: changed.map((o: any) => o.id) });
@@ -411,6 +426,7 @@ export async function releaseSupplierBatch(id: string, batchId: string, actor: U
     if (!batch) throw new SupplierBatchError("Batch not found.", 404);
     if (batch.state === "released") return state(tx, group);
     if (batch.state !== "prepared") throw new SupplierBatchError("This batch was ordered from the supplier. It cannot be released or requeued.");
+    await assertNoStockSwaps(tx, id, batchId);
     if ((batch.snapshot as any).orders.some((o: BatchOrder) => o.fullOrder)) {
       throw new SupplierBatchError("This batch contains split quantities from an existing purchased order. It cannot be released as a whole order.");
     }
@@ -421,6 +437,14 @@ export async function releaseSupplierBatch(id: string, batchId: string, actor: U
     await audit(tx, id, actor.username, "released", { batchId, reason: body.reason.trim() });
     return state(tx, group);
   }, database);
+}
+async function assertNoStockSwaps(tx: any, groupId: string, batchId: string, ids?: string[]) {
+  const [swap] = await tx.select({ id: events.id }).from(events).where(and(
+    eq(events.groupBuyId, groupId), eq(events.kind, "stock_swap"),
+    sql`${events.detail}->>'batchId' = ${batchId}`,
+    ...(ids ? [inArray(sql<string>`${events.detail}->>'orderId'`, ids)] : []),
+  )).limit(1);
+  if (swap) throw new SupplierBatchError("This batch contains confirmed swaps fulfilled from spare stock. Keep its original supplier purchase and reservations; do not refresh, release or requeue those orders.");
 }
 /** Explicit Admin correction, not a release or an edit of a placed vendor purchase. */
 export async function moveSupplierBatchOrders(id: string, batchId: string, actor: UpdateActor, body: any, database = db) {
@@ -474,6 +498,7 @@ export async function moveSupplierBatchOrders(id: string, batchId: string, actor
     if (source.exceptions.some((e: any) => ids.includes(e.orderId))) {
       throw new SupplierBatchError("Selected orders have changed since preparation. Resolve their exceptions first.");
     }
+    await assertNoStockSwaps(tx, id, batchId, ids);
     const selected = await tx.select().from(ordersTable).where(and(
       eq(ordersTable.groupBuyId, id), inArray(ordersTable.id, ids),
     )).orderBy(asc(ordersTable.id)).for("update");

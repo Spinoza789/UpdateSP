@@ -9,6 +9,7 @@ import { supplierData, saveSupplierConfig, confirmSupplierBatch, appendSupplierB
 import { moveSupplierBatchOrders, undoSupplierBatchMove, setSupplierBatchCompletion } from "../lib/supplier-batches";
 import { previewBatchMessage, queueBatchMessage, batchMessageHistory, listBatchMessageRecipients } from "../lib/supplier-batch-messages";
 import { previewBatchWholesale } from "../lib/supplier-batch-wholesale";
+import { previewStockSwap, confirmStockSwap } from "../lib/supplier-stock-swaps";
 
 const router = Router();
 const roots = ["/admin/group-buys/:id/supplier-batches", "/organiser/group-buys/:id/supplier-batches"];
@@ -86,4 +87,14 @@ const errors: ErrorRequestHandler = (error, _req, res, _next) => {
   res.status(error instanceof SupplierBatchError ? error.status : 500).json({ error: error instanceof SupplierBatchError ? error.message : "Supplier batch request failed. Please reload and retry." });
 };
 router.use(roots, errors);
+// Dedicated transactions own the money mutex; the ordinary edit guard is never bypassed.
+const stockSwapRoot = "/organiser/group-buys/:id/orders/:orderId/stock-swap";
+router.post(stockSwapRoot + "/preview", requireOrganiser, async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.json(await previewStockSwap(param(req, "id"), param(req, "orderId"), actor(req), req.body));
+}, errors);
+router.post(stockSwapRoot, requireOrganiser, async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.json(await confirmStockSwap(param(req, "id"), param(req, "orderId"), actor(req), req.body));
+}, errors);
 export default router;

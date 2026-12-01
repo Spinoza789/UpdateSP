@@ -1,4 +1,5 @@
 import type { SampleGB } from "../data.ts";
+import { confirmOrganiserStockSwap } from "../../../lib/organiser-stock-swap.ts";
 import type { OrganiserOrder, OrderStatus } from "../domain/order.ts";
 
 export interface OrganiserProfile {
@@ -592,10 +593,16 @@ export function createOrganiserApi(fetcher: typeof fetch = fetch) {
     `/organiser/group-buys/${encodeURIComponent(groupBuyId)}/orders/bulk-add-product`,
     { method: "POST", body },
   ),
-  updateOrder: (groupBuyId: string, orderId: string, body: Record<string, unknown>) => request(
-    `/organiser/group-buys/${encodeURIComponent(groupBuyId)}/orders/${encodeURIComponent(orderId)}`,
-    { method: "PATCH", body },
-  ),
+  updateOrder: async (groupBuyId: string, orderId: string, body: Record<string, unknown>) => {
+    const path = `/organiser/group-buys/${encodeURIComponent(groupBuyId)}/orders/${encodeURIComponent(orderId)}`;
+    try { return await request(path, { method: "PATCH", body }); }
+    catch (error) {
+      if (error instanceof OrganiserApiError && (error.data as any)?.code === "supplier_batch_locked" && body.lineItems) {
+        return confirmOrganiserStockSwap(`/api${path}`, body, { fetcher });
+      }
+      throw error;
+    }
+  },
   todos: (groupBuyId: string) => request<ApiTodo[]>(
     `/organiser/group-buys/${encodeURIComponent(groupBuyId)}/todos`,
   ),

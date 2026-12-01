@@ -590,7 +590,7 @@
 .oo-edit-title { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; }
 .oo-edit .oo-section { gap: 14px; }
 .oo-edit .oo-section-title { font-size: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--oo-line); }
-.oo-edit .oo-edit-items > div > .text-\[11px\]:first-child, .oo-edit .oo-edit-items > div > p:first-child { display: none; }  /* "Order Quantities" repeats the section title */
+.oo-edit .oo-edit-items > div:not(.oo-section-save) > .text-\[11px\]:first-child, .oo-edit .oo-edit-items > div:not(.oo-section-save) > p:first-child { display: none; }  /* Hide the repeated heading, never save errors. */
 .oo-edit :is(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), select, textarea) { border-radius: 10px !important; border-color: var(--oo-line) !important; background: var(--oo-card) !important; }
 .oo-edit :is(input, select, textarea):focus { border-color: var(--t-blue) !important; box-shadow: 0 0 0 3px color-mix(in srgb, var(--t-blue) 16%, transparent); }
 .oo-edit-line { background: var(--oo-card) !important; border-color: var(--oo-line) !important; }

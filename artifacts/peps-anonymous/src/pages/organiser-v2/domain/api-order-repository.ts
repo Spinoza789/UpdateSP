@@ -38,13 +38,16 @@ export function toApiOrderPatch(
   if (editableProductsChanged(previous, next)) {
     // Rows need a server line id (existing) or a catalogue product id (added);
     // anything else cannot be saved by the server.
-    patch.lineItems = next.products
+    patch.lineItems = [...next.products
       .filter(product => product.id || product.productId)
       .map(product => ({
         id: product.id,
         productId: product.productId,
         quantity: product.quantity,
-      }));
+      })),
+      ...previous.products.filter(product => product.id && !next.products.some(nextProduct => nextProduct.id === product.id))
+        .map(product => ({ id: product.id, quantity: 0 })),
+    ];
     if (next.requestPayment) patch.requestPayment = next.requestPayment;
   }
   return patch;

@@ -188,3 +188,36 @@ test("createOrganiserApi exposes the replacement workspace resource endpoints", 
     { url: "/api/organiser/lab-tests", method: "GET" },
   ]);
 });
+
+test("the replacement organiser dashboard reviews and confirms a batched product swap", async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const messages: string[] = [], requests: Array<{ url: string; body: any }> = [];
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {
+    confirm(message: string) { messages.push(message); return true; },
+    alert(message: string) { messages.push(message); },
+  } });
+  try {
+    const preview = { token: "reviewed", reference: "EU-001", orderCode: "123", currency: "USD",
+      before: [{ productName: "Original", quantity: 1 }], after: [{ productName: "Replacement", quantity: 1 }],
+      difference: 0, amountDue: 0, refundDue: 0, grandTotal: 100 };
+    const fetcher: typeof fetch = async (url, init) => {
+      requests.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      const body = requests.length === 1 ? { error: "Protected supplier purchase", code: "supplier_batch_locked" }
+        : String(url).endsWith("/preview") ? preview : { ok: true, order: { id: "O", amountDue: 0 } };
+      return new Response(JSON.stringify(body), { status: requests.length === 1 ? 409 : 200,
+        headers: { "content-type": "application/json" } });
+    };
+    const result = await createOrganiserApi(fetcher).updateOrder("G", "O", {
+      lineItems: [{ id: "old", quantity: 0 }, { productId: "new", quantity: 1 }],
+    });
+    assert.equal((result as any).order.id, "O");
+    assert.equal(messages.length, 2);
+    assert.match(messages[0], /EU-001/);
+    assert.equal(requests[1].url, "/api/organiser/group-buys/G/orders/O/stock-swap/preview");
+    assert.equal(requests[2].body.confirm, true);
+    assert.equal(requests[2].body.token, "reviewed");
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});

@@ -61,6 +61,9 @@ export async function undoMove(tx: any, group: any, batchId: string, actor: Upda
   }
   const { moved } = planMoveUndo(source, target, event);
   const ids: string[] = event.detail.orderIds;
+  if ([...(source.stockSwaps ?? []), ...(target.stockSwaps ?? [])].some((swap: any) => ids.includes(swap.orderId))) {
+    throw new SupplierBatchError("An affected order now has a confirmed spare-stock swap. Keep its supplier reservations unchanged.", 409);
+  }
   if ([...source.exceptions, ...target.exceptions].some((e: any) => ids.includes(e.orderId))) {
     throw new SupplierBatchError("An affected order changed after the move. Resolve its exception first.", 409);
   }

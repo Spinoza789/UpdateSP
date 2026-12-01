@@ -14,6 +14,7 @@ vi.mock("./refund-notifications", async importOriginal => ({
 describe.skipIf(process.env.SUPPLIER_BATCH_DB_TESTS !== "1")("regional supplier batches / PostgreSQL transactions", () => {
   let store: any, api: any, protect: any;
   const fixtures: string[] = [];
+  const swapProducts: string[] = [];
   const refundAccounts: string[] = [];
   const admin = { username: "synthetic-admin", admin: true };
   beforeAll(async () => {
@@ -41,6 +42,7 @@ describe.skipIf(process.env.SUPPLIER_BATCH_DB_TESTS !== "1")("regional supplier 
       });
     }
     for (const username of refundAccounts.splice(0)) await store.db.delete(store.accountsTable).where(eq(store.accountsTable.telegramUsername, username));
+    for (const id of swapProducts.splice(0)) await store.db.delete(store.productsTable).where(eq(store.productsTable.id, id));
   });
   async function fixture(qtys = [95, 10, 20], routes: Record<string, unknown>[] = [], telegramAlerts = false) {
     const id = randomUUID(); fixtures.push(id);
@@ -62,6 +64,67 @@ describe.skipIf(process.env.SUPPLIER_BATCH_DB_TESTS !== "1")("regional supplier 
     const result = await api.saveSupplierConfig(id, admin, {expectedVersion: 0, config: {enabled:true,telegramAlerts,regions:[{id:"eu",name:"EU",countries:["IT","DE"],targetKits:100}]}});
     return {id, ids, result};
   }
+  it.each(["prepared", "ordered"])("confirms spare-stock swaps without rewriting or requeuing a %s supplier purchase", async batchState => {
+    const swaps = await import("./supplier-stock-swaps");
+    const f = await fixture([100], [{ balanceTxHash: "synthetic-previous-balance",
+      balancePaymentStatus: "confirmed", balanceConfirmedAt: new Date("2026-01-02") }]);
+    await store.db.update(store.groupBuysTable).set({ organiserOrderEditEnabled: true, organiserCanEditQuantities: true })
+      .where(eq(store.groupBuysTable.id, f.id));
+    let view = await api.confirmSupplierBatch(f.id, admin, { regionId: "eu", token: f.result.proposals[0].token });
+    if (batchState === "ordered") view = await api.orderSupplierBatch(f.id, view.batches[0].id, admin, { confirm: true });
+    const batch = view.batches[0], productId = randomUUID();
+    swapProducts.push(productId);
+    await store.db.insert(store.productsTable).values({ id: productId, name: "Synthetic spare replacement", price: "11", stock: 1000 });
+    await store.db.insert(store.groupBuyProductsTable).values({ id: randomUUID(), groupBuyId: f.id, productId, active: true });
+    const [line] = await store.db.select().from(store.orderLineItemsTable).where(eq(store.orderLineItemsTable.orderId, f.ids[0]));
+    const input = { lineItems: [{ id: line.id, quantity: 0 }, { productId, quantity: 100 }] };
+    const actor = { username: "synthetic-organiser", admin: false };
+    const beforeBatch = (await store.db.select().from(store.gbSupplierBatchesTable).where(eq(store.gbSupplierBatchesTable.id, batch.id)))[0];
+    const allocations = await store.db.select().from(store.gbSupplierAllocationsTable).where(eq(store.gbSupplierAllocationsTable.orderId, f.ids[0]));
+    await expect(swaps.previewStockSwap(f.id, f.ids[0], { username: "outsider", admin: false }, input)).rejects.toThrow(/manage/i);
+    const preview = await swaps.previewStockSwap(f.id, f.ids[0], actor, input);
+    expect(preview).toMatchObject({ difference: 100, amountDue: 100, refundDue: 0 });
+    await expect(swaps.confirmStockSwap(f.id, f.ids[0], actor, { ...input, token: preview.token })).rejects.toThrow(/confirm/i);
+    await expect(swaps.confirmStockSwap(f.id, f.ids[0], actor, { ...input, token: "stale", confirm: true })).rejects.toThrow(/changed/i);
+    await store.db.update(store.productsTable).set({ price: "12" }).where(eq(store.productsTable.id, productId));
+    await expect(swaps.confirmStockSwap(f.id, f.ids[0], actor, { ...input, token: preview.token, confirm: true })).rejects.toThrow(/changed/i);
+    expect(await store.db.select().from(store.orderLineItemsTable).where(eq(store.orderLineItemsTable.orderId, f.ids[0]))).toEqual([line]);
+    await store.db.update(store.productsTable).set({ price: "11" }).where(eq(store.productsTable.id, productId));
+    await store.db.update(store.groupBuysTable).set({ organiserCanEditQuantities: false }).where(eq(store.groupBuysTable.id, f.id));
+    await expect(swaps.confirmStockSwap(f.id, f.ids[0], actor, { ...input, token: preview.token, confirm: true })).rejects.toThrow(/enabled/i);
+    await store.db.update(store.groupBuysTable).set({ organiserCanEditQuantities: true }).where(eq(store.groupBuysTable.id, f.id));
+    const result = await swaps.confirmStockSwap(f.id, f.ids[0], actor, { ...input, token: preview.token, confirm: true });
+    expect(result.order).toMatchObject({ grandTotal: 1100, amountDue: 100, paymentStatus: "confirmed", balancePaymentStatus: "unpaid" });
+    expect(result.order.lineItems).toHaveLength(1);
+    expect(result.order.lineItems[0]).toMatchObject({ productName: "Synthetic spare replacement", quantity: 100 });
+    const replay = await swaps.confirmStockSwap(f.id, f.ids[0], actor, { ...input, token: preview.token, confirm: true });
+    expect(replay).toEqual(result);
+    expect((await store.db.select().from(store.gbSupplierBatchesTable).where(eq(store.gbSupplierBatchesTable.id, batch.id)))[0]).toEqual(beforeBatch);
+    expect(await store.db.select().from(store.gbSupplierAllocationsTable).where(eq(store.gbSupplierAllocationsTable.orderId, f.ids[0]))).toEqual(allocations);
+    view = await api.supplierData(f.id, actor);
+    expect(view.proposals.flatMap((p: any) => p.orders)).toHaveLength(0);
+    expect(view.batches[0].exceptions).toEqual([]);
+    expect(view.batches[0].stockSwaps).toHaveLength(1);
+    if (batchState === "prepared") {
+      await expect(api.previewSupplierBatchRefresh(f.id, batch.id, actor, { expectedBatchToken: batch.snapshot.token })).rejects.toThrow(/spare|swap/i);
+      await expect(api.releaseSupplierBatch(f.id, batch.id, actor, { confirm: true, reason: "Synthetic test" })).rejects.toThrow(/spare|swap/i);
+      // The original purchase may still be submitted; its snapshot must not
+      // silently substitute the member's new spare-stock fulfilment products.
+      view = await api.orderSupplierBatch(f.id, batch.id, admin, { confirm: true });
+      expect(view.batches[0].snapshot).toEqual(beforeBatch.snapshot);
+      expect(view.batches[0].state).toBe("ordered");
+      const [currentOrder] = await store.db.select().from(store.ordersTable).where(eq(store.ordersTable.id, f.ids[0]));
+      expect(currentOrder).toMatchObject({ amountDue: "100.00", paymentStatus: "confirmed", grandTotal: "1100.00" });
+    }
+    const history = await store.db.select().from(store.gbSupplierEventsTable).where(and(
+      eq(store.gbSupplierEventsTable.groupBuyId, f.id), eq(store.gbSupplierEventsTable.kind, "stock_swap"),
+    ));
+    expect(history).toHaveLength(1);
+    expect(history[0].detail).toMatchObject({ actor: actor.username, batchId: batch.id, orderId: f.ids[0] });
+    expect(history[0].detail.previousBalancePayment).toMatchObject({
+      txHash: "synthetic-previous-balance", status: "confirmed",
+    });
+  });
   it.each([true, false])("manually prepares an under-target batch with explicit approval (admin=%s)", async (isAdmin) => {
     const f = await fixture([10, 5, 4, 3]);
     const actor = isAdmin ? admin : { username: "synthetic-organiser", admin: false };
