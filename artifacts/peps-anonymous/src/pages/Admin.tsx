@@ -1,5 +1,8 @@
 import { GbMultipleOrderBadge, GbMultipleOrderNotice } from "@/components/GbMultipleOrders";
 import { OrderReference } from "@/components/OrderReference";
+import { OrderTransactionEvidence, type TransactionLookup } from "@/components/OrderTransactionEvidence";
+import OrderDeliveryAddress from "@/components/admin/OrderDeliveryAddress";
+import "@/components/admin-orders.css";
 import { AccountHandle, AdminAccountNames, DiscordAccountId } from "@/components/admin/AccountHandle";
 import { AccountTypeFilter, type AccountType } from "@/components/admin/AccountTypeFilter";
 import { LinkedTelegramUsername } from "@/components/admin/LinkedTelegramUsername";
@@ -196,6 +199,8 @@ interface Order {
   refundStatus: string | null; refundReason: string | null; refundedAt: string | null;
   amountDue?: number; balancePaymentStatus?: string | null; balanceTxHash?: string | null; balanceConfirmedAt?: string | null;
   paymentUsdAmount?: number | null;
+  paymentCryptoNetwork?: string | null; balanceCryptoNetwork?: string | null;
+  supplierBatch?: { reference: string; sequence: number; state: string } | null;
   currency?: string | null; groupBuyId?: string | null; groupBuyName?: string | null;
   multipleGbOrderCount?: number; additionOfOrderId?: string | null;
   shippingCountry?: string | null; ipAddress?: string | null; geoCity?: string | null; geoCountry?: string | null;
@@ -703,6 +708,10 @@ function parseAdminImportItems(items: string): { productName: string; quantity: 
 }
 
 function OrdersTab({ secret }: { secret: string }) {
+  // Read-only chain lookup for the blockchain details shown on every order type.
+  const chainLookup = useCallback<TransactionLookup>((txid, chain, signal) => fetch(
+    `/api/admin/vendor-payments/transaction-details?${new URLSearchParams({ txid, network: chain })}`,
+    { headers: { "x-admin-secret": secret }, signal }), [secret]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -1317,6 +1326,20 @@ function OrdersTab({ secret }: { secret: string }) {
     return { totalQty, byCurrency, paid, unpaid, pending: filtered.length - paid - unpaid };
   }, [filtered]);
 
+  // One colour per vendor, used for the strip on wholesale and shared orders.
+  const vendorColors = useMemo(() => {
+    const palette = ["#2563EB", "#D97706", "#7C3AED", "#059669", "#DB2777", "#0891B2", "#DC2626", "#65A30D"];
+    const labels = [...new Set(orders.flatMap(o => o.orderType === "wholesale" || o.orderType === "wholesale_shared" ? o.supplierLabels ?? [] : []))].sort((a, b) => a.localeCompare(b));
+    return new Map(labels.map((label, index) => [label, palette[index % palette.length]]));
+  }, [orders]);
+  const vendorStrip = (labels: string[] | undefined) => {
+    const colors = [...new Set(labels ?? [])].sort((a, b) => a.localeCompare(b)).flatMap(label => vendorColors.get(label) ?? []);
+    if (!colors.length) return undefined;
+    // Several vendors on one order: split the strip into equal bands.
+    return colors.length === 1 ? colors[0]
+      : `linear-gradient(to bottom, ${colors.map((color, i) => `${color} ${(i / colors.length) * 100}% ${((i + 1) / colors.length) * 100}%`).join(", ")})`;
+  };
+
   const toggleSelect = (id: string) =>
     setSelected(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
 
@@ -1516,9 +1539,11 @@ function OrdersTab({ secret }: { secret: string }) {
     const trackingConsistent = members.every(m =>
       sameTrackingPackages(getTrackingPackages(m), trackingDraft));
     const trackingErrors = trackingPackageErrors(trackingDraft);
+    const shareStrip = vendorStrip(members.flatMap(m => m.supplierLabels ?? []));
     return (
-      <Card key={`share-${id}`} className={cn("overflow-hidden transition-colors", someSel && "ring-2 ring-primary/40")}>
-        <div className="flex items-center gap-2 p-4">
+      <div key={`share-${id}`} className="ao-order ao-share" data-open={isOpen || undefined} data-selected={someSel || undefined}
+        data-vendor={shareStrip ? "" : undefined} style={shareStrip ? { "--ao-vendor": shareStrip } as React.CSSProperties : undefined}>
+        <div className="ao-row">
           <input
             type="checkbox"
             checked={allSel}
@@ -1527,37 +1552,43 @@ function OrdersTab({ secret }: { secret: string }) {
             className="w-4 h-4 rounded accent-primary cursor-pointer shrink-0"
             aria-label="Select all members of shared order"
           />
-          <button className="flex items-center gap-2 sm:gap-3 text-left flex-1 min-w-0" onClick={() => toggleGroup(id)}>
-            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0 bg-teal-100 text-teal-700 border border-teal-200 inline-flex items-center gap-1 whitespace-nowrap">
-              <Users className="w-2.5 h-2.5" /> Shared
+          <button className="ao-row-btn" aria-expanded={isOpen} onClick={() => toggleGroup(id)}>
+            <span className="ao-cell ao-cell--status">
+              <span className="ao-status" data-status="shared"><Users className="w-3 h-3" aria-hidden />Shared</span>
             </span>
-            <span className="text-sm text-muted-foreground flex-1 flex items-center gap-1 min-w-0">
-              <User className="w-3 h-3 shrink-0 opacity-50" />
-              <span className="truncate font-medium text-foreground">{lead}</span>
-              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 bg-slate-100 text-slate-600 hidden sm:inline-flex whitespace-nowrap">
-                {members.length} members
+            <span className="ao-cell ao-cell--ref">
+              <span className="ao-ref ao-ref--plain">{members.length} member{members.length === 1 ? "" : "s"}</span>
+              <span className="ao-sub">{totalKits} kit{totalKits === 1 ? "" : "s"}</span>
+            </span>
+            <span className="ao-cell ao-cell--customer">
+              <span className="ao-customer">{lead}</span>
+              <span className="ao-sub">Shared order organiser</span>
+            </span>
+            <span className="ao-cell ao-cell--tags">
+              {recipient && (
+                <span className="bg-slate-100 text-slate-600 inline-flex items-center gap-1">
+                  <Truck className="w-2.5 h-2.5" />Ships to {recipient}
+                </span>
+              )}
+            </span>
+            <span className="ao-cell ao-cell--pay">
+              {paidCount > 0 && <span className="ao-pay" data-pay="confirmed">{paidCount} paid</span>}
+              {unpaidCount > 0 && <span className="ao-pay" data-pay="unpaid">{unpaidCount} unpaid</span>}
+            </span>
+            <span className="ao-cell ao-cell--total">
+              <span className="ao-total">
+                {Object.entries(byCurrency).map(([cur, total], i) => (
+                  <span key={cur}>{i > 0 ? " + " : ""}{fmtC(total, cur)}</span>
+                ))}
               </span>
+              <span className="ao-sub">group total</span>
             </span>
-            {recipient && (
-              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 bg-slate-100 text-slate-600 hidden md:inline-flex items-center gap-1 whitespace-nowrap">
-                <Truck className="w-2.5 h-2.5" />{recipient}
-              </span>
-            )}
-            <div className="flex items-center gap-1 shrink-0">
-              {paidCount > 0 && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-green-100 text-green-700">{paidCount} paid</span>}
-              {unpaidCount > 0 && <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-100 text-orange-700">{unpaidCount} unpaid</span>}
-            </div>
-            <span className="text-[10px] font-semibold text-muted-foreground shrink-0">{totalKits}×</span>
-            <span className="text-sm font-semibold shrink-0 whitespace-nowrap">
-              {Object.entries(byCurrency).map(([cur, total], i) => (
-                <span key={cur}>{i > 0 ? " + " : ""}{fmtC(total, cur)}</span>
-              ))}
-            </span>
-            {isOpen ? <ChevronUp className="w-4 h-4 text-muted-foreground shrink-0" /> : <ChevronDown className="w-4 h-4 text-muted-foreground shrink-0" />}
+            <ChevronDown className="ao-chevron w-4 h-4" aria-hidden />
           </button>
         </div>
+        <div className="ao-share-meta">
         <div className="mx-4 mb-2 flex flex-wrap items-center gap-1.5">
-          <OrderSupplierBadges labels={group.members.flatMap(o => o.supplierLabels ?? [])} />
+          <OrderSupplierBadges labels={group.members.flatMap(o => o.supplierLabels ?? [])} colors={vendorColors} />
           <SharedOrderFulfilmentPills statuses={paymentSummary?.orderStatusPills}
             shareStatus={paymentSummary?.status} unavailable={sharedPaymentSummaryError} />
         </div>
@@ -1648,6 +1679,7 @@ function OrdersTab({ secret }: { secret: string }) {
             </div>
           )}
         </div>
+        </div>
         <AnimatePresence>
           {isOpen && (
             <motion.div
@@ -1680,6 +1712,8 @@ function OrdersTab({ secret }: { secret: string }) {
                           <>
                             <p>Submitted: <span className="font-semibold">{payment.currency} · {payment.network}</span></p>
                             <p>Transaction: <span className="break-all font-mono">{payment.txHash}</span></p>
+                            <OrderTransactionEvidence orderId={`share-${id}`} lookup={chainLookup} expanded
+                              order={{ paymentTxHash: payment.txHash, paymentCryptoNetwork: payment.network }} />
                           </>
                         )}
                         {payment.status === "pending" && paymentStatus === "pending" && (
@@ -1750,7 +1784,7 @@ function OrdersTab({ secret }: { secret: string }) {
             </motion.div>
           )}
         </AnimatePresence>
-      </Card>
+      </div>
     );
   };
 
@@ -2226,7 +2260,7 @@ function OrdersTab({ secret }: { secret: string }) {
   if (loading) return <div className="flex items-center justify-center h-64"><Loader2 className="w-8 h-8 animate-spin text-muted-foreground" /></div>;
 
   return (
-    <div className="space-y-4">
+    <div className="ao space-y-4">
       {invoiceOrderId && (
         <div className="fixed inset-0 z-[70] overflow-y-auto bg-slate-950/50 p-3 sm:p-6">
           <div className="mx-auto min-h-full max-w-[1440px] rounded-lg bg-background p-4 shadow-2xl sm:p-6">
@@ -2267,22 +2301,49 @@ function OrdersTab({ secret }: { secret: string }) {
           </Card>
         </div>
       )}
+      {/* ── Page header: title, totals, actions ── */}
+      <header className="ao-head">
+        <div className="ao-head-title">
+          <h2>Orders</h2>
+          <p>{pagination ? `${pagination.total} order${pagination.total === 1 ? "" : "s"} match the current view` : "All customer orders in one place"}</p>
+          {msg && <span className="ao-head-msg" data-tone="ok">{msg}</span>}
+          {importMsg && <span className="ao-head-msg" data-tone={importMsg.includes("failed") || importMsg.includes("Failed") ? "bad" : "ok"}>{importMsg}</span>}
+        </div>
+        <div className="ao-head-actions">
+          <button type="button" className="ao-btn ao-btn--icon" onClick={load} title="Refresh orders" aria-label="Refresh orders"><RefreshCw className="w-4 h-4" /></button>
+          <button type="button" className="ao-btn" onClick={exportFilteredOrders} disabled={filtered.length === 0} title="Export the orders shown as a CSV file"><Download className="w-4 h-4" />Export</button>
+          <button type="button" className="ao-btn" onClick={downloadAdminTemplate} title="Download the CSV import template"><ScrollText className="w-4 h-4" />Template</button>
+          <button type="button" className="ao-btn" disabled={importing} onClick={() => importRef.current?.click()} title="Import orders from a CSV file">{importing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}Import</button>
+          <input ref={importRef} type="file" accept=".csv" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) handleAdminImportCsv(f); e.target.value = ""; }} />
+          <button type="button" className="ao-btn ao-btn--danger" data-active={showTrash || undefined} title="Deleted orders"
+            onClick={() => { setShowTrash(p => { if (!p) loadTrash(); return !p; }); }}>
+            <Trash2 className="w-4 h-4" />Trash{trashOrders.length > 0 && !showTrash ? ` (${trashOrders.length})` : ""}
+          </button>
+          <button type="button" className="ao-btn ao-btn--primary" onClick={openCreateForm}><Plus className="w-4 h-4" />New order</button>
+        </div>
+      </header>
+      {orderStats && (
+        <div className="ao-stats" aria-label="Totals for the orders shown">
+          <div className="ao-stat"><span>Orders</span><strong>{filtered.length}{pagination && filtered.length < pagination.total ? <small> of {pagination.total}</small> : null}</strong></div>
+          <div className="ao-stat"><span>Kits</span><strong>{orderStats.totalQty}</strong></div>
+          <div className="ao-stat"><span>Order value</span><strong>{Object.entries(orderStats.byCurrency).map(([cur, total]) => fmtC(total, cur)).join(" · ")}</strong></div>
+          <div className="ao-stat" data-tone="paid"><span>Paid</span><strong>{orderStats.paid}</strong></div>
+          <div className="ao-stat" data-tone="unpaid"><span>Unpaid</span><strong>{orderStats.unpaid}</strong></div>
+          <div className="ao-stat" data-tone="pending"><span>Pending</span><strong>{orderStats.pending}</strong></div>
+        </div>
+      )}
       {/* ── Order View Toggle: GB Orders / Wholesale / Shared Order / All ── */}
-      <div className="flex items-center gap-1 p-1 bg-muted rounded-xl w-fit mb-1">
+      <div className="ao-seg" role="tablist" aria-label="Order type">
         {([
-          { value: "gb", label: "GB Orders" },
+          { value: "gb", label: "Group buy" },
           { value: "wholesale", label: "Wholesale" },
-          { value: "shared", label: "Shared Order" },
-          { value: "all", label: "All" },
+          { value: "shared", label: "Shared orders" },
+          { value: "all", label: "All orders" },
         ] as const).map(opt => (
           <button
-            key={opt.value}
+            key={opt.value} type="button" role="tab" aria-selected={orderView === opt.value}
             onClick={() => setOrderView(opt.value)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-              orderView === opt.value
-                ? "bg-background text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
+            className="ao-seg-btn"
           >
             {opt.label}
           </button>
@@ -2302,32 +2363,31 @@ function OrdersTab({ secret }: { secret: string }) {
         const pendingPayCount = orders.filter(o => o.paymentStatus === "pending_confirmation").length;
         const pendingPayActive = paymentStatusFilter === "pending" && statusFilter === "all";
         return (
-          <div className="flex gap-1.5 flex-wrap">
+          <div className="ao-tabs" role="tablist" aria-label="Order status">
             {STATUS_TABS.map(t => {
               const count = t.value === "all" ? orders.length : orders.filter(o => o.status === t.value).length;
               const active = statusFilter === t.value && !pendingPayActive;
               return (
                 <button
-                  key={t.value}
+                  key={t.value} type="button" role="tab" aria-selected={active} data-status={t.value}
                   onClick={() => { setStatusFilter(t.value); setPaymentStatusFilter("all"); }}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${active ? t.activeColor : `bg-muted ${t.color} hover:bg-muted/80`}`}
+                  className="ao-tab"
                 >
+                  {t.value !== "all" && <i className="ao-dot" aria-hidden />}
                   {t.label}
-                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${active ? "bg-white/25" : "bg-background"}`}>
-                    {count}
-                  </span>
+                  <span className="ao-count">{count}</span>
                 </button>
               );
             })}
             {/* Pending Payments shortcut tab */}
             <button
+              type="button" role="tab" aria-selected={pendingPayActive} data-status="pending-pay"
               onClick={() => { setStatusFilter("all"); setPaymentStatusFilter("pending"); }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${pendingPayActive ? "bg-amber-500 text-white" : "bg-muted text-amber-600 hover:bg-muted/80"}`}
+              className="ao-tab ao-tab--end"
             >
-              Pending Payments
-              <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${pendingPayActive ? "bg-white/25" : "bg-background"}`}>
-                {pendingPayCount}
-              </span>
+              <i className="ao-dot" aria-hidden />
+              Pending payments
+              <span className="ao-count">{pendingPayCount}</span>
             </button>
           </div>
         );
@@ -2355,7 +2415,7 @@ function OrdersTab({ secret }: { secret: string }) {
 
         return (
           <>
-            <div className="flex gap-2 flex-wrap items-center">
+            <div className="ao-toolbar flex gap-2 flex-wrap items-center">
               {/* Search */}
               <div className="relative flex-1 min-w-44">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
@@ -2446,7 +2506,7 @@ function OrdersTab({ secret }: { secret: string }) {
                       <p className={sectionLabel}>Order Flags</p>
                       {([
                         { key: "noVs", label: "No Vendor Shipping", active: noVsFilter, toggle: () => setNoVsFilter(p => !p), count: orders.filter(o => o.vendorShipping === 0 || o.vendorShipping == null).length },
-                        { key: "direct", label: "🏠 Direct Shipping", active: directShippingFilter, toggle: () => setDirectShippingFilter(p => !p), count: orders.filter(o => o.directShippingRequested).length },
+                        { key: "direct", label: "Direct Shipping", active: directShippingFilter, toggle: () => setDirectShippingFilter(p => !p), count: orders.filter(o => o.directShippingRequested).length },
                       ]).map(f => (
                         <button key={f.key} onClick={f.toggle}
                           className={cn("w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold border transition-all",
@@ -2466,7 +2526,7 @@ function OrdersTab({ secret }: { secret: string }) {
                             const eff = rt === "direct" || rt === "reshipper" || rt === "unrouted" ? rt : o.directShippingRequested ? "direct" : o.reshipperUsername ? "reshipper" : "unrouted";
                             return eff === rv;
                           }).length;
-                          const label = rv === "all" ? "All" : rv === "direct" ? "🏠 Direct" : rv === "reshipper" ? "📦 Reshipper" : "❓ Unrouted";
+                          const label = rv === "all" ? "All" : rv === "direct" ? "Direct" : rv === "reshipper" ? "Reshipper" : "Unrouted";
                           return (
                             <button key={rv} onClick={() => setRoutingFilter(rv)}
                               className={cn("flex-1 min-w-[60px] px-2 py-1.5 rounded-lg text-[10px] font-semibold border transition-all text-center",
@@ -2518,7 +2578,7 @@ function OrdersTab({ secret }: { secret: string }) {
                             className={cn("flex-1 min-w-[60px] px-2 py-1.5 rounded-lg text-[10px] font-semibold border transition-all text-center",
                               batchLockedFilter === bv ? "bg-primary text-primary-foreground border-primary" : "bg-muted border-transparent text-muted-foreground hover:text-foreground"
                             )}>
-                            {bv === "all" ? "All" : bv === "locked" ? "🔒 Locked" : "🔓 Unlocked"}
+                            {bv === "all" ? "All" : bv === "locked" ? "Locked" : "Unlocked"}
                           </button>
                         ))}
                       </div>
@@ -2632,22 +2692,6 @@ function OrdersTab({ secret }: { secret: string }) {
                 <option value="pay_asc">First paid first</option>
               </select>
 
-              <Button variant="outline" size="icon" className="h-9 w-9 shrink-0" onClick={load}><RefreshCw className="w-4 h-4" /></Button>
-              <Button variant="outline" size="sm" className="gap-1.5 h-9 shrink-0" onClick={exportFilteredOrders} disabled={filtered.length === 0}><Download className="w-4 h-4" />CSV</Button>
-              <Button variant="outline" size="sm" className="gap-1.5 h-9 shrink-0" onClick={downloadAdminTemplate}><ScrollText className="w-4 h-4" />Tmpl</Button>
-              <Button variant="outline" size="sm" className="gap-1.5 h-9 shrink-0" disabled={importing} onClick={() => importRef.current?.click()}>{importing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}Import</Button>
-              <input ref={importRef} type="file" accept=".csv" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) handleAdminImportCsv(f); e.target.value = ""; }} />
-              <Button
-                variant={showTrash ? "default" : "outline"}
-                size="sm"
-                className={cn("gap-1.5 h-9 shrink-0", showTrash ? "bg-red-600 hover:bg-red-700 text-white" : "text-red-600 border-red-300 hover:bg-red-50")}
-                onClick={() => { setShowTrash(p => { if (!p) loadTrash(); return !p; }); }}
-              >
-                <Trash2 className="w-4 h-4" />{trashOrders.length > 0 && !showTrash ? trashOrders.length : "Trash"}
-              </Button>
-              <Button size="sm" className="gap-1.5 h-9 shrink-0" onClick={openCreateForm}><Plus className="w-4 h-4" />New Order</Button>
-              {msg && <span className="text-xs text-green-600 font-medium">{msg}</span>}
-              {importMsg && <span className="text-xs font-medium" style={{ color: importMsg.includes("failed") || importMsg.includes("Failed") ? "#dc2626" : "#16a34a" }}>{importMsg}</span>}
             </div>
 
             {/* Active filter chips */}
@@ -2676,7 +2720,7 @@ function OrdersTab({ secret }: { secret: string }) {
                 )}
                 {directShippingFilter && (
                   <button onClick={() => setDirectShippingFilter(false)} className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-xs font-medium hover:bg-indigo-200">
-                    🏠 Direct <X className="w-3 h-3" />
+                    Direct <X className="w-3 h-3" />
                   </button>
                 )}
 
@@ -2726,15 +2770,16 @@ function OrdersTab({ secret }: { secret: string }) {
           </>
         );
       })()}
+      <div className="ao-tools">
       {/* OOS Management Panel */}
-      <div className="border border-red-200 rounded-xl overflow-hidden">
+      <div className="ao-tool" data-open={showOosPanel || undefined} data-tone="oos">
         <button
-          className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-red-50 transition-colors"
+          className="ao-tool-head"
           onClick={() => { setShowOosPanel(p => !p); setOosResult(null); setOosError(""); }}
         >
           <div className="flex items-center gap-2">
-            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-red-100 text-red-600">OOS</span>
-            <span className="text-sm font-semibold text-foreground">Mark Products as Out of Stock</span>
+            <i className="ao-dot" aria-hidden />
+            <span className="text-sm font-semibold text-foreground">Mark products out of stock</span>
           </div>
           {showOosPanel ? <ChevronUp className="w-4 h-4 text-muted-foreground" /> : <ChevronDown className="w-4 h-4 text-muted-foreground" />}
         </button>
@@ -2774,8 +2819,8 @@ function OrdersTab({ secret }: { secret: string }) {
                             key={name}
                             className="flex items-center gap-2.5 px-3 py-2 transition-colors"
                             style={{
-                              background: isSelected ? "rgb(254 242 242)" : idx % 2 === 0 ? "#fff" : "#fafafa",
-                              borderTop: idx > 0 ? "1px solid #fee2e2" : undefined,
+                              background: isSelected ? "color-mix(in srgb, var(--ao-cancelled) 12%, transparent)" : "transparent",
+                              borderTop: idx > 0 ? "1px solid var(--ao-line)" : undefined,
                               opacity: isFullyOos ? 0.5 : 1,
                               cursor: isFullyOos ? "default" : "pointer",
                             }}
@@ -2824,14 +2869,14 @@ function OrdersTab({ secret }: { secret: string }) {
       </div>
 
       {/* Restore OOS Panel */}
-      <div className="border border-green-200 rounded-xl overflow-hidden">
+      <div className="ao-tool" data-open={showRestorePanel || undefined} data-tone="restore">
         <button
-          className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-green-50 transition-colors"
+          className="ao-tool-head"
           onClick={() => { setShowRestorePanel(p => !p); setRestoreResult(null); setRestoreError(""); }}
         >
           <div className="flex items-center gap-2">
-            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-green-100 text-green-700">RESTORE</span>
-            <span className="text-sm font-semibold text-foreground">Restore Out of Stock Products</span>
+            <i className="ao-dot" aria-hidden />
+            <span className="text-sm font-semibold text-foreground">Restore out-of-stock products</span>
           </div>
           {showRestorePanel ? <ChevronUp className="w-4 h-4 text-muted-foreground" /> : <ChevronDown className="w-4 h-4 text-muted-foreground" />}
         </button>
@@ -2870,8 +2915,8 @@ function OrdersTab({ secret }: { secret: string }) {
                             key={name}
                             className="flex items-center gap-2.5 px-3 py-2 transition-colors cursor-pointer"
                             style={{
-                              background: isSelected ? "rgb(240 253 244)" : idx % 2 === 0 ? "#fff" : "#fafafa",
-                              borderTop: idx > 0 ? "1px solid #bbf7d0" : undefined,
+                              background: isSelected ? "color-mix(in srgb, var(--ao-completed) 12%, transparent)" : "transparent",
+                              borderTop: idx > 0 ? "1px solid var(--ao-line)" : undefined,
                             }}
                           >
                             <input
@@ -2915,12 +2960,13 @@ function OrdersTab({ secret }: { secret: string }) {
           })()}
         </AnimatePresence>
       </div>
+      </div>
 
       {/* Trash Panel */}
       <AnimatePresence>
         {showTrash && (
           <motion.div initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
-            <div className="border-2 border-red-200 rounded-xl bg-red-50 p-4 space-y-3">
+            <div className="ao-trash p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Trash2 className="w-4 h-4 text-red-600" />
@@ -3164,8 +3210,8 @@ function OrdersTab({ secret }: { secret: string }) {
       </AnimatePresence>
       {/* Bulk action bar */}
       {someSelected && (
-        <div className="flex items-center gap-2 p-3 bg-primary/5 border border-primary/20 rounded-xl flex-wrap">
-          <span className="text-sm font-medium text-primary">{selected.size} selected</span>
+        <div className="ao-bulk flex items-center gap-2 flex-wrap">
+          <span className="text-sm font-semibold text-primary">{selected.size} selected</span>
           <div className="flex items-center gap-1.5">
             <select
               value={bulkStatus}
@@ -3212,7 +3258,7 @@ function OrdersTab({ secret }: { secret: string }) {
       <GbMultipleOrderNotice people={multipleOrderPeople} checked={multipleOnly}
         scope={gbFilter ? "this group buy" : "these group buys"}
         onChange={value => { setMultipleOnly(value); setCurrentPage(1); setSelected(new Set()); setSelectAllPages(false); }} />
-      <div className="flex items-center justify-between gap-2 py-1 px-1">
+      <div className="ao-pager flex items-center justify-between gap-2">
         {pagination && pagination.totalPages > 1 ? (
           <>
             <button
@@ -3276,56 +3322,30 @@ function OrdersTab({ secret }: { secret: string }) {
           </button>
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-1">
-        <div className="flex items-center gap-2 text-xs text-muted-foreground shrink-0">
-          <input type="checkbox" checked={allSelected} onChange={toggleAll}
-            className="w-4 h-4 rounded accent-primary cursor-pointer"
-            title={selectAllPages ? "Deselect all" : allSelected ? "Deselect page" : "Select page"} />
-          <span>
-            <span className="font-semibold text-foreground">{filtered.length}</span>
-            {pagination && filtered.length < pagination.total && (
-              <span className="text-muted-foreground">/{pagination.total}</span>
-            )}
-            {" "}order{filtered.length !== 1 ? "s" : ""}
-          </span>
-        </div>
-        {orderStats && (
-          <>
-            <span className="text-muted-foreground/40 text-xs hidden sm:inline">|</span>
-            <span className="text-xs text-muted-foreground">
-              <span className="font-semibold text-foreground">{orderStats.totalQty}</span> kits
-            </span>
-            {Object.entries(orderStats.byCurrency).map(([cur, total]) => (
-              <span key={cur} className="text-xs font-semibold text-foreground">{fmtC(total, cur)}</span>
-            ))}
-            <span className="text-muted-foreground/40 text-xs hidden sm:inline">|</span>
-            <div className="flex items-center gap-1.5">
-              {orderStats.paid > 0 && (
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-green-100 text-green-700">{orderStats.paid} paid</span>
-              )}
-              {orderStats.unpaid > 0 && (
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-100 text-orange-700">{orderStats.unpaid} unpaid</span>
-              )}
-              {orderStats.pending > 0 && (
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600">{orderStats.pending} pending</span>
-              )}
-            </div>
-          </>
-        )}
+      <div className="ao-list">
+      <div className="ao-list-head">
+        <input type="checkbox" checked={allSelected} onChange={toggleAll}
+          className="w-4 h-4 rounded accent-primary cursor-pointer" aria-label="Select all orders on this page"
+          title={selectAllPages ? "Deselect all" : allSelected ? "Deselect page" : "Select page"} />
+        <span>Status</span><span>Order</span><span>Customer</span><span>Details</span><span>Payment</span><span className="ao-num">Total</span><span />
       </div>
-      <div className="space-y-2">
+      <div className="ao-rows">
         {(() => {
         const renderOrderCard = (order: Order, nested = false) => {
           const isOpen = expanded === order.id;
           const ed = editing[order.id] ?? {};
           const hasChanges = Object.keys(editing[order.id] ?? {}).length > 0;
           const isSelected = selected.has(order.id);
+          const isWholesaleOrder = order.orderType === "wholesale" || order.orderType === "wholesale_shared";
+          const wholesaleStrip = isWholesaleOrder ? vendorStrip(order.supplierLabels) : undefined;
           return (
-            <Card key={order.id} className={cn("overflow-hidden transition-colors", isMultipleGbOrder(order) && "gb-multiple-order-row", isSelected && "ring-2 ring-primary/40", nested && "border-l-2 border-teal-300")}>
-              <div className="flex items-center gap-2 p-4">
+            <div key={order.id} className={cn("ao-order", isMultipleGbOrder(order) && "gb-multiple-order-row")}
+              data-open={isOpen || undefined} data-selected={isSelected || undefined} data-nested={nested || undefined}
+              data-vendor={wholesaleStrip ? "" : undefined} style={wholesaleStrip ? { "--ao-vendor": wholesaleStrip } as React.CSSProperties : undefined}>
+              <div className="ao-row">
                 <input type="checkbox" checked={isSelected} onChange={() => toggleSelect(order.id)}
-                  className="w-4 h-4 rounded accent-primary cursor-pointer shrink-0" />
-                <button className="flex items-center gap-3 text-left flex-1 min-w-0"
+                  className="w-4 h-4 rounded accent-primary cursor-pointer shrink-0" aria-label={`Select order ${order.code}`} />
+                <button className="ao-row-btn" aria-expanded={isOpen}
                   onClick={() => {
                     const next = isOpen ? null : order.id;
                     setExpanded(next);
@@ -3336,35 +3356,37 @@ function OrdersTab({ secret }: { secret: string }) {
                         .catch(() => {});
                     }
                   }}>
-                <span className={cn("text-xs font-bold px-2 py-1 rounded-full shrink-0", STATUS_COLORS[order.status] ?? "bg-muted text-muted-foreground")}>
-                  {order.status}
+                <span className="ao-cell ao-cell--status">
+                  <span className="ao-status" data-status={order.status}><i className="ao-dot" aria-hidden />{order.status}</span>
                 </span>
-                <span className="font-mono font-bold text-sm min-w-0"><OrderReference order={order} /></span>
-                <span className="text-[11px] text-muted-foreground shrink-0 whitespace-nowrap inline-flex items-center gap-1">
-                  <CalendarDays className="w-3 h-3 opacity-50" />
-                  {new Date(order.createdAt).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "2-digit" })}
+                <span className="ao-cell ao-cell--ref">
+                  <span className="ao-ref"><OrderReference order={order} /></span>
+                  <span className="ao-sub">{new Date(order.createdAt).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}</span>
                 </span>
-                <span className="text-sm text-muted-foreground flex-1 flex flex-wrap items-center gap-1 min-w-0">
-                  <User className="w-3 h-3 shrink-0 opacity-50" />
-                  <span className="truncate"><AccountHandle username={order.telegramUsername} /></span>
+                <span className="ao-cell ao-cell--customer">
+                  <span className="ao-customer"><AccountHandle username={order.telegramUsername} /></span>
+                  <span className="ao-sub">
+                    {order.groupBuyId
+                      ? (gbs.find(g => g.id === order.groupBuyId)?.name ?? order.groupBuyName ?? "Group buy")
+                      : order.orderType === "wholesale_shared" ? "Shared order" : order.orderType === "wholesale" || order.isWholesale ? "Wholesale" : "Direct order"}
+                  </span>
+                </span>
+                <span className="ao-cell ao-cell--tags">
                   <GbMultipleOrderBadge order={order} />
-                  {!gbFilter && order.groupBuyId && (() => {
-                    const gbName = gbs.find(g => g.id === order.groupBuyId)?.name ?? order.groupBuyId;
-                    return (
-                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 bg-blue-50 text-blue-700 border border-blue-200 hidden sm:inline-flex whitespace-nowrap">
-                        {gbName}
-                      </span>
-                    );
-                  })()}
-                </span>
+                  {order.supplierBatch && (
+                    <span className="ao-batch" data-state={order.supplierBatch.state}
+                      title={`Supplier batch ${order.supplierBatch.reference} — ${order.supplierBatch.state === "ordered" ? "ordered from the supplier" : order.supplierBatch.state === "prepared" ? "saved, not yet ordered" : order.supplierBatch.state}`}>
+                      <Package className="w-3 h-3" aria-hidden />Batch {order.supplierBatch.reference}
+                    </span>
+                  )}
                 {(order.shippingCountry || order.accountCountry) && (
                   <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 bg-slate-100 text-slate-600 hidden sm:inline-flex items-center gap-1">
                     <Globe className="w-2.5 h-2.5" />{normalizeCountry(order.shippingCountry || order.accountCountry || "")}
                   </span>
                 )}
                 {order.groupBuyId && (
-                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0 hidden sm:inline-flex items-center ${(order.adminFee ?? 0) > 0 ? "bg-green-100 text-green-700" : "bg-red-100 text-red-600"}`}>
-                    AF
+                  <span title={(order.adminFee ?? 0) > 0 ? "Admin fee charged on this order" : "No admin fee on this order"} className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0 hidden sm:inline-flex items-center ${(order.adminFee ?? 0) > 0 ? "bg-slate-100 text-slate-600" : "bg-amber-100 text-amber-700"}`}>
+                    {(order.adminFee ?? 0) > 0 ? "Admin fee" : "No admin fee"}
                   </span>
                 )}
                 {order.reshipperUsername && (
@@ -3372,13 +3394,13 @@ function OrdersTab({ secret }: { secret: string }) {
                     <Truck className="w-2.5 h-2.5" />{order.reshipperUsername}
                   </span>
                 )}
-                {order.isWholesale && (
+                {order.isWholesale && order.groupBuyId && (
                   <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0 bg-teal-100 text-teal-700 border border-teal-200 hidden sm:inline-flex items-center gap-1 whitespace-nowrap">
-                    🏪 Wholesale
+                    Wholesale
                   </span>
                 )}
                 <CreditPaymentPill creditsApplied={order.creditsApplied} grandTotal={order.grandTotal} currency={order.currency} />
-                <OrderSupplierBadges labels={order.supplierLabels} />
+                <OrderSupplierBadges labels={order.supplierLabels} colors={isWholesaleOrder ? vendorColors : undefined} />
                 {order.missingAddress && (
                   <span title="Missing delivery address" className="flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0 bg-red-100 text-red-600 border border-red-200">
                     <AlertTriangle className="w-2.5 h-2.5" />Addr
@@ -3399,11 +3421,9 @@ function OrdersTab({ secret }: { secret: string }) {
                     <FileEdit className="w-2.5 h-2.5" />Draft
                   </span>
                 )}
-                {order.paymentStatus !== "unpaid" && (
-                  <span className={cn("text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0", PAYMENT_COLORS[order.paymentStatus])}>
-                    {PAYMENT_LABELS[order.paymentStatus]}
-                  </span>
-                )}
+                </span>
+                <span className="ao-cell ao-cell--pay">
+                  <span className="ao-pay" data-pay={order.paymentStatus}>{PAYMENT_LABELS[order.paymentStatus] ?? order.paymentStatus}</span>
                 {order.paymentStatus === "confirmed" && (order.paymentUsdAmount ?? 0) > 0 && (order.paymentUsdAmount ?? 0) < order.grandTotal && (order.paymentUsdAmount ?? 0) >= order.grandTotal * 0.96 && (
                   <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0 bg-orange-100 text-orange-700 border border-orange-300 whitespace-nowrap" title={`Paid ${order.currency === "GBP" ? "£" : "$"}${(order.paymentUsdAmount ?? 0).toFixed(2)} of ${order.currency === "GBP" ? "£" : "$"}${order.grandTotal.toFixed(2)}`}>
                     ⚠ underpaid {order.currency === "GBP" ? "£" : "$"}{(order.grandTotal - (order.paymentUsdAmount ?? 0)).toFixed(2)}
@@ -3419,37 +3439,38 @@ function OrdersTab({ secret }: { secret: string }) {
                     balance paid
                   </span>
                 )}
-                {order.lineItems.length > 0 && (
-                  <span className="text-[10px] font-semibold text-muted-foreground shrink-0">
-                    {order.lineItems.reduce((s, li) => s + li.quantity, 0)}×
-                  </span>
-                )}
-                <span className="text-sm font-semibold shrink-0">{fmtC(getCreditAdjustedTotal(order.grandTotal, order.creditsApplied), order.currency)}</span>
-                {isOpen ? <ChevronUp className="w-4 h-4 text-muted-foreground shrink-0" /> : <ChevronDown className="w-4 h-4 text-muted-foreground shrink-0" />}
+                </span>
+                <span className="ao-cell ao-cell--total">
+                  <span className="ao-total">{fmtC(getCreditAdjustedTotal(order.grandTotal, order.creditsApplied), order.currency)}</span>
+                  {order.lineItems.length > 0 && (
+                    <span className="ao-sub">{order.lineItems.reduce((s, li) => s + li.quantity, 0)} kit{order.lineItems.reduce((s, li) => s + li.quantity, 0) === 1 ? "" : "s"}</span>
+                  )}
+                </span>
+                <ChevronDown className="ao-chevron w-4 h-4" aria-hidden />
                 </button>
               </div>
               <AnimatePresence>
                 {isOpen && (
                   <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
                     exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.18 }} className="overflow-hidden">
-                    <div className="border-t border-border">
+                    <div className="ao-detail">
                       {/* ── View as member strip ── */}
-                      <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-amber-50">
+                      <div className="ao-detail-bar">
                         <button
                           onClick={() => handleImpersonateOrder(order.id, order.telegramUsername)}
                           disabled={impersonatingOrderId === order.id}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-amber-500 hover:bg-amber-600 disabled:opacity-50 transition-colors"
+                          className="ao-btn"
                         >
                           {impersonatingOrderId === order.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Eye className="w-3 h-3" />}
                           View as <AccountHandle username={order.telegramUsername} />
                         </button>
-                        <span className="text-[10px] text-amber-700">Opens their account in a new tab</span>
+                        <span className="ao-sub">Opens their account in a new tab</span>
                         {impersonateOrderErr[order.id] && <span className="text-xs text-red-600 font-semibold ml-2">{impersonateOrderErr[order.id]}</span>}
                         <button
                           onClick={() => setInvoiceOrderId(order.id)}
-                          className="ml-auto flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 transition-colors"
+                          className="ao-btn ml-auto"
                         >
-                          <FileText className="w-3 h-3" />Edit invoice
+                          <FileText className="w-3.5 h-3.5" />Edit invoice
                         </button>
                       </div>
                       {/* ── Sub-tab bar ── */}
@@ -3482,7 +3503,7 @@ function OrdersTab({ secret }: { secret: string }) {
 
                       {/* ── OVERVIEW TAB ── */}
                       {(orderTab[order.id] ?? "overview") === "overview" && (
-                      <div className="px-4 pb-5 pt-4 space-y-4">
+                      <div className="ao-overview px-4 pb-5 pt-4 space-y-4">
                       <div>
                         <div className="flex items-center justify-between mb-2">
                           <p className="text-xs font-bold text-muted-foreground uppercase tracking-widest">Items</p>
@@ -3641,7 +3662,7 @@ function OrdersTab({ secret }: { secret: string }) {
                         )}
                         {(order.directShippingCost ?? 0) > 0 && !order.directShippingRequested && (
                           <div className="flex justify-between text-indigo-700 font-medium">
-                            <span>🏠 Direct Shipping Cost</span>
+                            <span>Direct Shipping Cost</span>
                             <span>{fmtC(order.directShippingCost!, order.currency)}</span>
                           </div>
                         )}
@@ -3779,6 +3800,10 @@ function OrdersTab({ secret }: { secret: string }) {
                             />
                           </div>
                         )}
+                        <div className="px-3 py-2 border-t border-border space-y-1.5">
+                          <p className="text-[10px] font-bold text-muted-foreground">Blockchain details</p>
+                          <OrderTransactionEvidence orderId={order.id} order={order} lookup={chainLookup} showEmpty expanded />
+                        </div>
                         <AdminOrderDispatchImages orderId={order.id} secret={secret} />
                         {clearBalanceEnabled && (order.amountDue ?? 0) > 0 && !["confirmed", "waived"].includes(order.balancePaymentStatus ?? "") && (
                           <div className="px-3 py-2 border-t border-amber-200 bg-amber-50">
@@ -3849,32 +3874,16 @@ function OrdersTab({ secret }: { secret: string }) {
                       </div>
                         );
                       })()}
-                      <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-3 space-y-2">
-                        <p className="text-xs font-bold text-blue-700 uppercase tracking-widest">Delivery Address</p>
-                        {order.shippingPhone && <p className="text-xs text-muted-foreground">📞 {order.shippingPhone}</p>}
-                        {order.shippingEmail && <p className="text-xs text-muted-foreground">✉️ {order.shippingEmail}</p>}
-                        {order.shippingCountry && <p className="text-xs text-muted-foreground font-medium">{normalizeCountry(order.shippingCountry)}</p>}
-                        <div className="space-y-1">
-                          <Label className="text-xs text-muted-foreground">Recipient Name</Label>
-                          <Input className="h-9 text-sm"
-                            placeholder="Full name"
-                            value={ed.shippingName ?? order.shippingName ?? ""}
-                            onChange={e => updateEdit(order.id, "shippingName", e.target.value)} />
-                        </div>
-                        <div className="space-y-1">
-                          <Label className="text-xs text-muted-foreground">Address</Label>
-                          <textarea className="w-full rounded-lg border border-input bg-background p-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary min-h-[72px] resize-none"
-                            placeholder="Street, city, postcode, country…"
-                            value={ed.shippingAddress ?? order.shippingAddress ?? ""}
-                            onChange={e => updateEdit(order.id, "shippingAddress", e.target.value)} />
-                        </div>
-                        {(ed.shippingName !== undefined || ed.shippingAddress !== undefined) &&
-                          (ed.shippingName !== order.shippingName || ed.shippingAddress !== order.shippingAddress) && (
-                          <Button size="sm" className="w-full gap-1.5" onClick={() => saveOrder(order.id)} disabled={saving === order.id}>
-                            {saving === order.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <><Save className="w-3.5 h-3.5" />Save Address</>}
-                          </Button>
-                        )}
-                      </div>
+                      <OrderDeliveryAddress
+                        name={ed.shippingName ?? order.shippingName ?? ""}
+                        address={ed.shippingAddress ?? order.shippingAddress ?? ""}
+                        country={order.shippingCountry ? normalizeCountry(order.shippingCountry) : ""}
+                        phone={order.shippingPhone ?? ""}
+                        email={order.shippingEmail ?? ""}
+                        saving={saving === order.id}
+                        onChange={(field, value) => updateEdit(order.id, field, value)}
+                        onSave={() => saveOrder(order.id)}
+                      />
                       {(order.accountCountry || order.ipAddress) && (
                         <div className="grid grid-cols-2 gap-2">
                           {order.accountCountry && (
@@ -4020,7 +4029,7 @@ function OrdersTab({ secret }: { secret: string }) {
                         </div>
                         <div className="rounded-lg border border-sky-200 bg-sky-50/40 p-3 space-y-2">
                           <Label className="text-xs font-bold text-sky-700 uppercase tracking-widest block">Delivery Requirements</Label>
-                          <p className="text-[11px] text-sky-700/70 -mt-1">Force this order to require a delivery address and/or QR code upload, overriding the shipping option default.</p>
+                          <p className="text-[11px] text-muted-foreground -mt-1">Force this order to require a delivery address and/or QR code upload, overriding the shipping option default.</p>
                           <label className="flex items-center gap-2 text-sm text-sky-900 cursor-pointer">
                             <input type="checkbox" className="rounded h-4 w-4"
                               checked={ed.requiresAddressOverride === undefined ? !!order.customShippingRequiresAddress : ed.requiresAddressOverride === null ? !!order.shippingOptionRequiresAddress : !!ed.requiresAddressOverride}
@@ -4043,7 +4052,7 @@ function OrdersTab({ secret }: { secret: string }) {
                         </div>
                         <div className="rounded-lg border border-amber-200 bg-amber-50/40 p-3 space-y-2">
                           <Label className="text-xs font-bold text-amber-700 uppercase tracking-widest block">Balance Owed</Label>
-                          <p className="text-[11px] text-amber-700/70 -mt-1">Outstanding amount the customer must pay. Setting this marks their payment as partial and shows a payment prompt on their order page.</p>
+                          <p className="text-[11px] text-muted-foreground -mt-1">Outstanding amount the customer must pay. Setting this marks their payment as partial and shows a payment prompt on their order page.</p>
                           <div className="flex items-center gap-2">
                             <span className="text-sm font-semibold text-amber-700">{order.currency === "GBP" ? "£" : "$"}</span>
                             <Input type="number" min="0" step="0.01" className="h-9 text-sm flex-1"
@@ -4307,9 +4316,9 @@ function OrdersTab({ secret }: { secret: string }) {
                               </div>
                               <div className="flex gap-2">
                                 {([
-                                  { value: "direct", label: "🏠 Direct", desc: "Ship to customer's home address" },
-                                  { value: "reshipper", label: "📦 Reshipper", desc: "Via reshipper hub" },
-                                  { value: "unrouted", label: "❓ Unrouted", desc: "Not yet assigned" },
+                                  { value: "direct", label: "Direct", desc: "Ship to customer's home address" },
+                                  { value: "reshipper", label: "Reshipper", desc: "Via reshipper hub" },
+                                  { value: "unrouted", label: "Unrouted", desc: "Not yet assigned" },
                                 ] as const).map(opt => (
                                   <button key={opt.value} title={opt.desc}
                                     disabled={isPending}
@@ -4599,7 +4608,7 @@ function OrdersTab({ secret }: { secret: string }) {
                   </motion.div>
                 )}
               </AnimatePresence>
-            </Card>
+            </div>
           );
         };
         return orderRows.map((row) => row.type === "header"
@@ -4608,6 +4617,7 @@ function OrdersTab({ secret }: { secret: string }) {
         })()}
         {loadError && <div className="text-center py-8 text-red-500 font-mono text-sm">Orders failed to load: {loadError}</div>}
         {!loadError && filtered.length === 0 && <div className="text-center py-16 text-muted-foreground">No orders found</div>}
+      </div>
       </div>
 
       {/* ─── Bulk Tracking Section ──────────────────────────────── */}

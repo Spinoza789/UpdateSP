@@ -30,6 +30,8 @@ import { requireAdmin, setAdminMutationSummary, getAdminUsername } from "../midd
 import { db } from "@workspace/db";
 import ExcelJS from "exceljs";
 import {
+  gbSupplierAllocationsTable,
+  gbSupplierBatchesTable,
   ordersTable,
   orderLineItemsTable,
   orderNotesTable,
@@ -303,6 +305,8 @@ function fmtOrder(o: Record<string, any>, lineItems: Record<string, any>[] = [])
     paymentConfirmedAt: o.paymentConfirmedAt instanceof Date ? o.paymentConfirmedAt.toISOString() : (o.paymentConfirmedAt ?? null),
     paymentUsdAmount: o.paymentUsdAmount != null ? parseFloat(String(o.paymentUsdAmount)) : null,
     paymentCryptoCurrency: (o as any).paymentCryptoCurrency ?? null,
+    paymentCryptoNetwork: (o as any).paymentCryptoNetwork ?? null,
+    balanceCryptoNetwork: typeof (o as any).balanceCryptoQuote?.network === "string" ? (o as any).balanceCryptoQuote.network : null,
     amountDue: o.amountDue != null ? parseFloat(String(o.amountDue)) : 0,
     balancePaymentStatus: o.balancePaymentStatus ?? null,
     balanceTxHash: (o as any).balanceTxHash ?? null,
@@ -698,6 +702,14 @@ export async function adminOrdersHandler(req: Request, res: Response): Promise<v
     id: productsTable.id, wholesaleVendorId: productsTable.wholesaleVendorId, vendor: productsTable.vendor,
   }).from(productsTable).where(inArray(productsTable.id, supplierProductIds)) : [];
   const supplierVendors = wholesaleIds.size ? await getVendors() : [];
+  // Supplier batch each order was saved into, so Admin can show the batch number on the order.
+  const batchRows = orders.length ? await db.select({
+    orderId: gbSupplierAllocationsTable.orderId, reference: gbSupplierBatchesTable.reference,
+    sequence: gbSupplierBatchesTable.sequence, state: gbSupplierBatchesTable.state,
+  }).from(gbSupplierAllocationsTable)
+    .innerJoin(gbSupplierBatchesTable, eq(gbSupplierBatchesTable.id, gbSupplierAllocationsTable.batchId))
+    .where(inArray(gbSupplierAllocationsTable.orderId, orders.map(o => o.id))) : [];
+  const batchByOrder = new Map(batchRows.map(row => [row.orderId, { reference: row.reference, sequence: row.sequence, state: row.state }]));
   const formatted = orders.map((o) => {
     const currency = o.groupBuyId ? (gbCurrencyMap.get(o.groupBuyId) ?? null) : null;
     // Only fall back to the gbReshippers leg lookup when:
@@ -732,6 +744,7 @@ export async function adminOrdersHandler(req: Request, res: Response): Promise<v
       ...fmtOrder({ ...o, currency } as unknown as Record<string, any>, (liByOrder.get(o.id) ?? []).map(li =>
         fs3Pricing ? { ...li, costVendorId: fs3Pricing.vendorIdFor(li) } : li) as unknown as Record<string, any>[]),
       reshipperUsername, accountCountry, isWholesale,
+      supplierBatch: batchByOrder.get(o.id) ?? null,
       supplierLabels: orderSupplierLabels(o, liByOrder.get(o.id) ?? [], supplierProducts, supplierVendors,
         o.sharedOrderId ? shareMetaMap.get(o.sharedOrderId)?.vendorId : null),
       missingAddress, hasUnresolvedBalance, needsBalanceDueReview, hasDraft,

@@ -18,6 +18,7 @@ import {
   orderLineItemsTable,
   productsTable,
   accountsTable,
+  customersTable,
   WHOLESALE_SHARE_SPLIT_MODES,
   type WholesaleShareItem,
   type WholesaleShareSplitMode,
@@ -201,7 +202,37 @@ const MEMBER_ALREADY_CONFIRMED = Symbol("share_member_already_confirmed");
 // receives the parcel — the address itself is read from that member's own saved
 // account profile, never trusted from the organiser's request body. Returns null
 // when the member hasn't saved a usable address (needs at least line 1 + country).
-async function deliveryAddressFor(username: string): Promise<{
+// Recipient name for a parcel seeded from a saved account address. Accounts hold no
+// name, so use the organiser's self-declared full name when the organiser is the
+// recipient, then any name on the member's customer record, and only then the username.
+async function deliveryRecipientName(
+  username: string,
+  share: { creatorUsername: string; organiserFullName: string | null },
+): Promise<string> {
+  const isOrganiser = share.creatorUsername.toLowerCase() === username.toLowerCase();
+  const organiserName = isOrganiser ? share.organiserFullName?.trim() : "";
+  if (organiserName) return organiserName;
+  const [customer] = await db
+    .select({ fullName: customersTable.fullName })
+    .from(customersTable)
+    .where(sql`lower(regexp_replace(${customersTable.telegramUsername}, '^@', '')) = ${username.replace(/^@/, "").toLowerCase()}`);
+  return customer?.fullName?.trim() || username;
+}
+
+function organiserIsRecipientByDefaultName(share: {
+  creatorUsername: string; organiserFullName: string | null; deliveryUsername: string | null; shippingName: string | null;
+}): boolean {
+  if (!share.deliveryUsername || share.deliveryUsername.toLowerCase() !== share.creatorUsername.toLowerCase()) return false;
+  const current = (share.shippingName ?? "").trim().replace(/^@/, "").toLowerCase();
+  if (!current) return false;
+  return current === share.creatorUsername.replace(/^@/, "").toLowerCase()
+    || current === (share.organiserFullName ?? "").trim().toLowerCase();
+}
+
+async function deliveryAddressFor(
+  username: string,
+  share: { creatorUsername: string; organiserFullName: string | null },
+): Promise<{
   name: string; phone: string | null; email: string | null; address: string; country: string;
 } | null> {
   const [acct] = await db
@@ -221,7 +252,7 @@ async function deliveryAddressFor(username: string): Promise<{
   const cityLine = [acct.addressCity, acct.addressPostcode].filter(Boolean).join(" ").trim();
   const address = [acct.addressLine1, acct.addressLine2, cityLine].filter(Boolean).join("\n");
   const phone = [acct.addressPhonePrefix, acct.addressPhone].filter(Boolean).join(" ").trim() || null;
-  return { name: username, phone, email: acct.email ?? null, address, country: acct.country };
+  return { name: await deliveryRecipientName(username, share), phone, email: acct.email ?? null, address, country: acct.country };
 }
 
 // Which member usernames have a usable saved delivery address (line 1 + country).
@@ -1413,7 +1444,7 @@ router.put("/wholesale-shares/:id/delivery", requireWholesaleOrAdmin, async (req
   // never trusted from THIS request body — the organiser can't type it for someone.
   const changingReceiver = (share.deliveryUsername ?? "").toLowerCase() !== deliveryMember.username.toLowerCase();
   if (changingReceiver) {
-    const addr = await deliveryAddressFor(deliveryMember.username);
+    const addr = await deliveryAddressFor(deliveryMember.username, share);
     // CONDITIONAL update gated on status='open' — if a concurrent lock/cancel won
     // the race after our precheck, no row updates and we respond 409 rather than
     // mutating the shipping snapshot of an already-locked share.
@@ -1941,6 +1972,10 @@ router.put("/wholesale-shares/:id/settings", requireWholesaleOrAdmin, async (req
       await tx.update(wholesaleSharesTable)
         .set({
           ...(organiserFullName !== undefined ? { organiserFullName } : {}),
+          // Keep the parcel name in step when the organiser is the recipient and the
+          // name on the parcel is still their username or their previous full name.
+          ...(organiserFullName !== undefined && locked.status === "open" && organiserIsRecipientByDefaultName(share)
+            ? { shippingName: organiserFullName } : {}),
           maxMembers,
           minKitsPerMember: minVal,
           maxKitsPerMember: maxVal,
@@ -2333,7 +2368,7 @@ router.post("/admin/wholesale-shares/:id/remove-members", async (req, res): Prom
 
     let replacementAddress: Awaited<ReturnType<typeof deliveryAddressFor>> = null;
     if (replacementMember) {
-      replacementAddress = await deliveryAddressFor(replacementMember.username);
+      replacementAddress = await deliveryAddressFor(replacementMember.username, share);
       if (!replacementAddress?.phone) {
         return {
           kind: "invalid" as const,

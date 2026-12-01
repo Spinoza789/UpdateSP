@@ -1172,3 +1172,10 @@
   .oo-cell--status > * { max-width: 100%; }
   .oo-total { align-self: center; }
 }
+
+/* Blockchain details used outside the organiser page (Admin): supply the colours .oo-page normally provides. */
+.oo-txs--standalone {
+  --oo-line: color-mix(in srgb, var(--t-text) 12%, transparent);
+  --oo-card: var(--t-surface);
+}
+:is(.dark, [data-theme="dark"]) .oo-txs--standalone { --oo-line: rgba(255, 255, 255, .12); }

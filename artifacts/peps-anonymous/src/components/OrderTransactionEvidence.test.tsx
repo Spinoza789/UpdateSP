@@ -46,6 +46,15 @@ afterEach(async () => {
 });
 afterAll(() => dom.window.close());
 describe("organiser payment blockchain details", () => {
+  it("uses the supplied lookup when there is no group buy (Admin wholesale and shared orders)", async () => {
+    const lookup = vi.fn().mockResolvedValue({ ok: true, json: async () => evidence });
+    await act(async () => root.render(h(QueryClientProvider, { client },
+      h(OrderTransactionEvidence, { orderId: "W", order: { paymentTxHash: hash }, lookup }))));
+    await settled(() => expect(container.textContent).toContain("22:13:20 UTC"));
+    expect(lookup).toHaveBeenCalledWith(hash, "Ethereum", expect.anything());
+    expect(fetch).not.toHaveBeenCalled();
+    expect(container.querySelector(".oo-txs--standalone")).not.toBeNull();
+  });
   it("shows the actual UTC block time, sender wallet and Etherscan transaction/address links", async () => {
     seed(); await render();
     expect(container.querySelector("time")?.dateTime).toBe(evidence.blockTime);

@@ -11,8 +11,10 @@ interface Evidence {
     recipient?: string; recipientType?: "wallet" | "token_account"; amount?: string; currency?: string;
   }>;
 }
-function Transaction({ groupBuyId, orderId, txid, label, network }: {
-  groupBuyId: string; orderId: string; txid: string; label: string; network?: string | null;
+/** Fetches the chain record for one transaction; used where the organiser order route does not apply (Admin). */
+export type TransactionLookup = (txid: string, chain: "Ethereum" | "Solana", signal: AbortSignal) => Promise<Response>;
+function Transaction({ groupBuyId, orderId, txid, label, network, lookup, expanded }: {
+  groupBuyId?: string; orderId: string; txid: string; label: string; network?: string | null; lookup?: TransactionLookup; expanded?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
@@ -27,16 +29,16 @@ function Transaction({ groupBuyId, orderId, txid, label, network }: {
     return () => observer.disconnect();
   }, []);
   const query = useQuery<Evidence>({
-    queryKey: ["organiser-transaction-evidence", groupBuyId, orderId, txid],
+    queryKey: [lookup ? "admin-transaction-evidence" : "organiser-transaction-evidence", groupBuyId, orderId, txid],
     queryFn: async ({ signal }) => {
-      const response = await fetch(`/api/organiser/group-buys/${encodeURIComponent(groupBuyId)}/orders/${encodeURIComponent(orderId)}/transaction-details?${new URLSearchParams({ txid })}`, {
+      const response = lookup ? await lookup(txid, chain!, signal) : await fetch(`/api/organiser/group-buys/${encodeURIComponent(groupBuyId ?? "")}/orders/${encodeURIComponent(orderId)}/transaction-details?${new URLSearchParams({ txid })}`, {
         credentials: "include", signal,
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Could not load blockchain details.");
       return result;
     },
-    enabled: !!chain && visible && !!groupBuyId && !!orderId,
+    enabled: !!chain && visible && (!!lookup || !!groupBuyId && !!orderId),
     staleTime: 60_000, gcTime: 0, retry: false, refetchOnWindowFocus: false,
   });
   const evidence = query.data;
@@ -88,9 +90,8 @@ function Transaction({ groupBuyId, orderId, txid, label, network }: {
         </div>}
         {!senders.length && !evidence.senderAddress && <div><dt>Sender wallet</dt><dd>Not available</dd></div>}
       </dl>}
-      {payments.length > 0 && <details className="oo-tx-more">
-        <summary>More details</summary>
-        <dl className="oo-tx-grid">
+      {payments.length > 0 && (() => {
+        const transfers = <dl className="oo-tx-grid">
           {payments.map((transfer, index) => <div key={`${transfer.recipient}:${transfer.amount}:${index}`} className="oo-tx-transfer">
             <div><dt>Amount sent</dt><dd><strong>{transfer.amount} {transfer.currency}</strong></dd></div>
             <div>
@@ -98,8 +99,10 @@ function Transaction({ groupBuyId, orderId, txid, label, network }: {
               <dd>{address(transfer.recipient!)}</dd>
             </div>
           </div>)}
-        </dl>
-      </details>}
+        </dl>;
+        // Admin shows the transfer straight away; organisers open it on demand.
+        return expanded ? transfers : <details className="oo-tx-more"><summary>More details</summary>{transfers}</details>;
+      })()}
       {(query.error || evidence?.message || evidence?.status === "unavailable") && <p role="alert" className="oo-tx-alert">
         {query.error instanceof Error ? query.error.message : evidence?.message ?? "Blockchain details are temporarily unavailable."}
       </p>}
@@ -108,20 +111,25 @@ function Transaction({ groupBuyId, orderId, txid, label, network }: {
     </>}
   </div>;
 }
-export function OrderTransactionEvidence({ groupBuyId, orderId, order, showEmpty = false }: {
+export function OrderTransactionEvidence({ groupBuyId, orderId, order, showEmpty = false, lookup, expanded = false }: {
   groupBuyId?: string; orderId: string; order: OrderTransactionReferences;
+  /** Admin pages pass their own lookup; the group buy is then not required. */
+  lookup?: TransactionLookup;
+  /** Show the amount and receiving address straight away instead of behind "More details". */
+  expanded?: boolean;
   /** Say so explicitly when the order has no transaction, instead of rendering nothing. */
   showEmpty?: boolean;
 }) {
-  if (!groupBuyId) return null;
+  if (!groupBuyId && !lookup) return null;
+  const rootClass = lookup ? "oo-txs oo-txs--standalone" : "oo-txs";
   const transactions = orderTransactionReferences(order);
   if (!transactions.length) {
-    return showEmpty ? <div className="oo-txs" aria-label="Payment transaction details">
+    return showEmpty ? <div className={rootClass} aria-label="Payment transaction details">
       <div className="oo-tx"><p className="oo-tx-status">No transaction has been recorded for this order yet, so there are no blockchain details.</p></div>
     </div> : null;
   }
-  return <div className="oo-txs" aria-label="Payment transaction details">
+  return <div className={rootClass} aria-label="Payment transaction details">
     {transactions.map(transaction => <Transaction key={`${groupBuyId}:${orderId}:${transaction.txid}`}
-      groupBuyId={groupBuyId} orderId={orderId} {...transaction} />)}
+      groupBuyId={groupBuyId} orderId={orderId} lookup={lookup} expanded={expanded} {...transaction} />)}
   </div>;
 }
